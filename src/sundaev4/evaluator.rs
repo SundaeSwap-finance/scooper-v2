@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
 use pallas_crypto::hash::Hasher;
-use pallas_primitives::conway::{self, RedeemerTag, RedeemersKey, TransactionOutput};
+use pallas_primitives::conway::{self, RedeemerTag, RedeemersKey};
 use pallas_primitives::{ExUnits, Hash, PlutusData};
 use tracing::warn;
 
@@ -179,7 +179,7 @@ pub struct FailedScriptContext {
 /// applies CIP-0069 convention (single argument for V3), and evaluates.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_scoop_tx(
-    tx_body: &conway::PseudoTransactionBody<TransactionOutput>,
+    tx_body: &conway::TransactionBody<'_>,
     redeemers: &[(RedeemersKey, PlutusData, ExUnits)],
     resolved_inputs: &BTreeMap<cardano_types::TransactionInput, ResolvedTxOut>,
     resolved_ref_inputs: &BTreeMap<cardano_types::TransactionInput, ResolvedTxOut>,
@@ -357,7 +357,7 @@ pub fn evaluate_scoop_tx(
 /// context the node builds for the same tx. Returns the paths written.
 #[allow(clippy::too_many_arguments)]
 pub fn dump_script_contexts(
-    tx_body: &conway::PseudoTransactionBody<TransactionOutput>,
+    tx_body: &conway::TransactionBody<'_>,
     redeemers: &[(RedeemersKey, PlutusData, ExUnits)],
     resolved_inputs: &BTreeMap<cardano_types::TransactionInput, ResolvedTxOut>,
     resolved_ref_inputs: &BTreeMap<cardano_types::TransactionInput, ResolvedTxOut>,
@@ -397,7 +397,7 @@ pub fn dump_script_contexts(
 /// Determine which script hash to evaluate and build the ScriptPurpose.
 pub(crate) fn resolve_script_and_purpose(
     key: &RedeemersKey,
-    tx_body: &conway::PseudoTransactionBody<TransactionOutput>,
+    tx_body: &conway::TransactionBody<'_>,
     resolved_inputs: &BTreeMap<cardano_types::TransactionInput, ResolvedTxOut>,
 ) -> Result<(Hash<28>, ScriptPurpose)> {
     match key.tag {
@@ -434,7 +434,7 @@ pub(crate) fn resolve_script_and_purpose(
         }
         RedeemerTag::Mint => {
             let mint = tx_body.mint.as_ref().context("mint redeemer but no mint in tx body")?;
-            let mut policies: Vec<Hash<28>> = mint.iter().map(|(p, _)| *p).collect();
+            let mut policies: Vec<Hash<28>> = mint.keys().copied().collect();
             policies.sort();
             let policy = policies
                 .get(key.index as usize)
@@ -446,7 +446,7 @@ pub(crate) fn resolve_script_and_purpose(
             // Find the withdrawal at this sorted index
             let withdrawals =
                 tx_body.withdrawals.as_ref().context("reward redeemer but no withdrawals")?;
-            let sorted_accounts: Vec<_> = withdrawals.iter().map(|(a, _)| a.clone()).collect();
+            let sorted_accounts: Vec<_> = withdrawals.keys().cloned().collect();
             let account = sorted_accounts
                 .get(key.index as usize)
                 .context("reward redeemer index out of bounds")?;

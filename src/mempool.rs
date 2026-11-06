@@ -532,7 +532,7 @@ pub async fn submit_via_node(
     client.abort().await;
     match result {
         Ok(Response::Accepted) => Ok(()),
-        Ok(Response::Rejected(reason)) => Err(NodeSubmitError::Rejected(hex::encode(&reason.0))),
+        Ok(Response::Rejected(reason)) => Err(NodeSubmitError::Rejected(format!("{reason:?}"))),
         Err(e) => Err(NodeSubmitError::Transport(e.to_string())),
     }
 }
@@ -1222,15 +1222,16 @@ mod tests {
         let (cbor, watch) = partial_fill_scoop_tx();
         let mut tx: conway::Tx = minicbor::decode(&cbor).expect("tx decodes");
         for output in tx.transaction_body.outputs.iter_mut() {
-            if let conway::PseudoTransactionOutput::PostAlonzo(o) = output
-                && let Some(conway::PseudoDatumOption::Data(d)) = &o.datum_option
+            if let conway::TransactionOutput::PostAlonzo(o) = output
+                && let Some(conway::DatumOption::Data(d)) = o.datum_option.as_deref()
             {
                 let datum = d.0.clone();
                 let hash = pallas_crypto::hash::Hasher::<256>::hash(
                     &minicbor::to_vec(&datum).expect("datum encodes"),
                 );
-                o.datum_option = Some(conway::PseudoDatumOption::Hash(hash));
-                tx.transaction_witness_set.plutus_data = NonEmptySet::from_vec(vec![datum]);
+                o.datum_option = Some(conway::DatumOption::Hash(hash).into());
+                tx.transaction_witness_set.plutus_data =
+                    NonEmptySet::from_vec(vec![datum]).map(Into::into);
             }
         }
         let cbor = minicbor::to_vec(&tx).expect("tx encodes");

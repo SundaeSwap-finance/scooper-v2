@@ -10,8 +10,7 @@ use async_trait::async_trait;
 use num_traits::Signed;
 use pallas_addresses::{Address, ScriptHash};
 use pallas_crypto::hash::Hasher;
-use pallas_primitives::conway::RedeemerTag;
-use pallas_traverse::{Era, MultiEraOutput, MultiEraTx};
+use pallas_traverse::{Era, MultiEraOutput, MultiEraRedeemerTag, MultiEraTx};
 use plutus_parser::{AsPlutus, PlutusData};
 use tokio::sync::{Mutex, broadcast};
 use tracing::{debug, info, trace, warn};
@@ -804,9 +803,9 @@ impl SundaeV4Indexer {
 
     fn parse_redeemer<T: AsPlutus>(&self, tx: &MultiEraTx, spend_index: usize) -> Option<T> {
         let redeemers = tx.redeemers();
-        let redeemer = redeemers
-            .iter()
-            .find(|r| r.tag() == RedeemerTag::Spend && r.index() == spend_index as u32)?;
+        let redeemer = redeemers.iter().find(|r| {
+            r.multi_era_tag() == MultiEraRedeemerTag::Spend && r.index() == spend_index as u32
+        })?;
         T::from_plutus(redeemer.data().clone()).ok()
     }
 }
@@ -855,9 +854,9 @@ pub fn extract_cs_config_from_tx(
 
     let wd_index = withdrawal_index_of_script(tx, cs_script_hash)?;
     let redeemers = tx.redeemers();
-    let redeemer = redeemers
-        .iter()
-        .find(|r| r.tag() == RedeemerTag::Reward && r.index() == wd_index as u32)?;
+    let redeemer = redeemers.iter().find(|r| {
+        r.multi_era_tag() == MultiEraRedeemerTag::Reward && r.index() == wd_index as u32
+    })?;
     let parsed: ConstantSumRedeemer = AsPlutus::from_plutus(redeemer.data().clone()).ok()?;
     match parsed {
         ConstantSumRedeemer::Create { initial_state, .. } => {
@@ -884,9 +883,9 @@ pub fn extract_fee_split_config_from_tx(
 
     let wd_index = withdrawal_index_of_script(tx, fs_script_hash)?;
     let redeemers = tx.redeemers();
-    let redeemer = redeemers
-        .iter()
-        .find(|r| r.tag() == RedeemerTag::Reward && r.index() == wd_index as u32)?;
+    let redeemer = redeemers.iter().find(|r| {
+        r.multi_era_tag() == MultiEraRedeemerTag::Reward && r.index() == wd_index as u32
+    })?;
     let parsed: FeeSplitRedeemer = AsPlutus::from_plutus(redeemer.data().clone()).ok()?;
     match parsed {
         FeeSplitRedeemer::Create { config, .. } => Some(config),
@@ -925,7 +924,7 @@ fn reward_redeemer_data(tx: &MultiEraTx, script_hash: &ScriptHash) -> Option<Plu
     let wd_index = withdrawal_index_of_script(tx, script_hash)?;
     tx.redeemers()
         .iter()
-        .find(|r| r.tag() == RedeemerTag::Reward && r.index() == wd_index as u32)
+        .find(|r| r.multi_era_tag() == MultiEraRedeemerTag::Reward && r.index() == wd_index as u32)
         .map(|r| r.data().clone())
 }
 
@@ -1051,8 +1050,9 @@ pub fn extract_ss_config_candidates(
         return vec![];
     };
     let redeemers = tx.redeemers();
-    let Some(redeemer) =
-        redeemers.iter().find(|r| r.tag() == RedeemerTag::Reward && r.index() == wd_index as u32)
+    let Some(redeemer) = redeemers
+        .iter()
+        .find(|r| r.multi_era_tag() == MultiEraRedeemerTag::Reward && r.index() == wd_index as u32)
     else {
         return vec![];
     };
@@ -1076,10 +1076,10 @@ pub fn extract_ss_config_candidates(
                 let Some(spend_index) = inputs.iter().position(|k| *k == key) else {
                     continue;
                 };
-                let Some(spend) = redeemers
-                    .iter()
-                    .find(|r| r.tag() == RedeemerTag::Spend && r.index() == spend_index as u32)
-                else {
+                let Some(spend) = redeemers.iter().find(|r| {
+                    r.multi_era_tag() == MultiEraRedeemerTag::Spend
+                        && r.index() == spend_index as u32
+                }) else {
                     continue;
                 };
                 let Ok(PoolRedeemer::Action { transcript, .. }) =
@@ -1141,8 +1141,11 @@ pub fn extract_bcl_config_candidates(
     // Read the configured module's redeemer first, so its candidates come
     // first in the list; then every other withdrawal redeemer.
     let preferred = withdrawal_index_of_script(tx, bcl_script_hash).map(|i| i as u32);
-    let mut redeemers: Vec<_> =
-        tx.redeemers().into_iter().filter(|r| r.tag() == RedeemerTag::Reward).collect();
+    let mut redeemers: Vec<_> = tx
+        .redeemers()
+        .into_iter()
+        .filter(|r| r.multi_era_tag() == MultiEraRedeemerTag::Reward)
+        .collect();
     redeemers.sort_by_key(|r| (Some(r.index()) != preferred, r.index()));
 
     let mut found = vec![];
@@ -1268,9 +1271,9 @@ pub fn extract_fee_split_config_for_pool_from_tx(
 
     let wd_index = withdrawal_index_of_script(tx, fs_script_hash)?;
     let redeemers = tx.redeemers();
-    let redeemer = redeemers
-        .iter()
-        .find(|r| r.tag() == RedeemerTag::Reward && r.index() == wd_index as u32)?;
+    let redeemer = redeemers.iter().find(|r| {
+        r.multi_era_tag() == MultiEraRedeemerTag::Reward && r.index() == wd_index as u32
+    })?;
     let parsed: FeeSplitRedeemer = AsPlutus::from_plutus(redeemer.data().clone()).ok()?;
     match parsed {
         FeeSplitRedeemer::Create { config, .. } => Some(config),

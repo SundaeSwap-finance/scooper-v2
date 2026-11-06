@@ -609,7 +609,7 @@ pub struct FillPieces {
     pub order_address: Vec<u8>,
     pub order_value: Value,
     pub order_datum: PlutusData,
-    pub continuing_output: conway::TransactionOutput,
+    pub continuing_output: conway::TransactionOutput<'static>,
     /// The swap script's reference UTxO.
     pub ref_inputs: Vec<TransactionInput>,
     /// Upper bound (POSIX ms) the transaction must respect, when the order
@@ -686,16 +686,17 @@ impl FillContext<'_> {
         let mut new_datum = d.clone();
         new_datum.prev_input = Some(order.input.clone());
         let continuing_output = conway::TransactionOutput::PostAlonzo(
-            pallas_primitives::babbage::PseudoPostAlonzoTransactionOutput {
+            pallas_primitives::babbage::GenPostAlonzoTransactionOutput {
                 address: pallas_primitives::Bytes::from(order.address.clone()),
                 value: crate::sundaev4::tx_builder::value_to_conway(&value)?,
-                datum_option: Some(conway::PseudoDatumOption::Data(CborWrap(
-                    new_datum.to_plutus(),
-                ))),
+                datum_option: Some(
+                    conway::DatumOption::Data(CborWrap(new_datum.to_plutus().into())).into(),
+                ),
                 // Requirement: a continuing output may carry no reference
                 // script.
                 script_ref: None,
-            },
+            }
+            .into(),
         );
 
         Ok(FillPieces {
@@ -1779,7 +1780,7 @@ pub(crate) mod replay_tests {
     }
 
     pub struct Replay {
-        pub body: conway::TransactionBody,
+        pub body: conway::TransactionBody<'static>,
         pub redeemers: Vec<(conway::RedeemersKey, PlutusData, ExUnits)>,
         pub resolved_inputs: BTreeMap<TransactionInput, ResolvedTxOut>,
         pub resolved_refs: BTreeMap<TransactionInput, ResolvedTxOut>,
@@ -1787,8 +1788,10 @@ pub(crate) mod replay_tests {
     }
 
     pub fn replay(fill_hex: &str) -> Replay {
-        let bytes = hex::decode(fill_hex.trim()).expect("fixture is hex");
-        let tx: conway::Tx = minicbor::decode(&bytes).expect("conway tx decodes");
+        // Leaked so the decoded body, which borrows its bytes, can live in `Replay`.
+        let bytes: &'static [u8] =
+            Box::leak(hex::decode(fill_hex.trim()).expect("fixture is hex").into_boxed_slice());
+        let tx: conway::Tx<'static> = minicbor::decode(bytes).expect("conway tx decodes");
         let utxos = utxo_set();
 
         let mut resolved_inputs = BTreeMap::new();
@@ -1810,7 +1813,7 @@ pub(crate) mod replay_tests {
         }
         let scripts = ScriptStore::from_ref_utxos(&ref_outputs).expect("scripts load");
         let redeemers: Vec<(conway::RedeemersKey, PlutusData, ExUnits)> =
-            match tx.transaction_witness_set.redeemer.as_ref().expect("fill has redeemers") {
+            match tx.transaction_witness_set.redeemer.as_deref().expect("fill has redeemers") {
                 conway::Redeemers::List(list) => list
                     .iter()
                     .map(|r| {
@@ -1829,7 +1832,7 @@ pub(crate) mod replay_tests {
                 }
             };
         Replay {
-            body: tx.transaction_body,
+            body: tx.transaction_body.unwrap(),
             redeemers,
             resolved_inputs,
             resolved_refs,
@@ -1857,7 +1860,9 @@ pub(crate) mod replay_tests {
         }
     }
 
-    fn swap_output(body: &mut conway::TransactionBody) -> &mut conway::TransactionOutput {
+    fn swap_output<'a>(
+        body: &'a mut conway::TransactionBody<'static>,
+    ) -> &'a mut conway::TransactionOutput<'static> {
         let hash = hex::decode(SWAP_HASH).unwrap();
         body.outputs
             .iter_mut()
@@ -1868,7 +1873,7 @@ pub(crate) mod replay_tests {
             .expect("continuing output present")
     }
 
-    fn bump(out: &mut conway::TransactionOutput, class: &AssetClass, delta: i64) {
+    fn bump(out: &mut conway::TransactionOutput<'_>, class: &AssetClass, delta: i64) {
         let conway::TransactionOutput::PostAlonzo(p) = out else {
             panic!("post-alonzo")
         };
@@ -1880,7 +1885,7 @@ pub(crate) mod replay_tests {
 
     fn probe(
         fill_hex: &str,
-        edit: impl FnOnce(&mut conway::TransactionBody),
+        edit: impl FnOnce(&mut conway::TransactionBody<'static>),
     ) -> anyhow::Result<()> {
         let mut r = replay(fill_hex);
         edit(&mut r.body);
@@ -1978,15 +1983,14 @@ pub(crate) mod replay_tests {
             let conway::TransactionOutput::PostAlonzo(p) = out else {
                 panic!()
             };
-            let Some(conway::PseudoDatumOption::Data(d)) = &p.datum_option else {
+            let Some(conway::DatumOption::Data(d)) = p.datum_option.as_deref() else {
                 panic!()
             };
             let mut parsed = SwapDatum::parse(&d.0).expect("datum parses");
             // Point prev_input at something else.
             parsed.prev_input = Some(TransactionInput::new([0u8; 32].into(), 0));
-            p.datum_option = Some(conway::PseudoDatumOption::Data(CborWrap(
-                parsed.to_plutus(),
-            )));
+            p.datum_option =
+                Some(conway::DatumOption::Data(CborWrap(parsed.to_plutus().into())).into());
         })
         .expect_err("a wrong prev_input must fail");
         assert!(
@@ -2005,13 +2009,12 @@ pub(crate) mod replay_tests {
             let conway::TransactionOutput::PostAlonzo(p) = out else {
                 panic!()
             };
-            let Some(conway::PseudoDatumOption::Data(d)) = &p.datum_option else {
+            let Some(conway::DatumOption::Data(d)) = p.datum_option.as_deref() else {
                 panic!()
             };
             let parsed = SwapDatum::parse(&d.0).expect("datum parses");
-            p.datum_option = Some(conway::PseudoDatumOption::Data(CborWrap(
-                parsed.to_plutus(),
-            )));
+            p.datum_option =
+                Some(conway::DatumOption::Data(CborWrap(parsed.to_plutus().into())).into());
         })
         .expect("a datum we re-encoded ourselves still matches");
     }
