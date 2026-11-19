@@ -206,8 +206,11 @@ in actions/order.ts, devnet-verified):
    their own genesis — the scooper's `slot_config` is explicit config, so
    just document that devnet configs must match the running chain, and that
    upper validity bounds must stay inside the node's forecast horizon
-   (~300 slots) or submission fails with `TimeTranslationPastHorizon`
-   (VALIDITY_RANGE=180 slots at tx_builder.rs:122 is already safe).
+   (~300 slots) or submission fails with `TimeTranslationPastHorizon`.
+   The TTL is `max(tip, now) + validity-range`, and `validity-range` cannot
+   go below `DEFAULT_VALIDITY_RANGE` (300 slots, tx_builder.rs): it exists
+   to be raised under congestion. A devnet with such a short horizon needs
+   a longer one (larger `securityParam` or smaller `activeSlotsCoeff`).
 
 ## Workstream E — tests + end-to-end
 

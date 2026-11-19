@@ -139,6 +139,7 @@ async fn run() -> Result<()> {
             }
         } else {
             exec.resolve_secret_key().expect("failed to resolve scooper secret key");
+            exec.check_validity_range().expect("invalid validity-range");
         }
     }
     let v4_execution = protocol.v4.as_ref().and_then(|v4| v4.execution.clone());
