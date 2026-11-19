@@ -207,7 +207,8 @@ in actions/order.ts, devnet-verified):
    just document that devnet configs must match the running chain, and that
    upper validity bounds must stay inside the node's forecast horizon
    (~300 slots) or submission fails with `TimeTranslationPastHorizon`
-   (VALIDITY_RANGE=180 slots at tx_builder.rs:122 is already safe).
+   (`DEFAULT_VALIDITY_RANGE` = 300 slots in tx_builder.rs, overridable with
+   `validity-range` in the execution config).
 
 ## Workstream E — tests + end-to-end
 
