@@ -1804,8 +1804,8 @@ impl SundaeV4Indexer {
     }
 }
 
-/// What the output scan of one transaction body found, before it is applied
-/// to the state.
+/// What the output scans of a transaction's bodies found, before it is
+/// applied to the state. Every body adds to the same value.
 #[derive(Default)]
 struct ProducedOutputs {
     updated_pools: BTreeMap<Ident, Arc<SundaeV4Pool>>,
@@ -1813,9 +1813,9 @@ struct ProducedOutputs {
     new_invalid_orders: Vec<InvalidOrder>,
     new_settings: Option<Arc<SundaeV4Settings>>,
     new_fee_settings: Option<Arc<crate::sundaev4::types::SundaeV4FeeSettings>>,
-    /// (token_name, OrderConfig) for settings entries the body creates.
+    /// (token_name, OrderConfig) for settings entries the bodies create.
     new_order_configs: Vec<(Vec<u8>, Arc<SundaeV4OrderConfig>)>,
-    /// The body created a Cardano-Swaps order.
+    /// A body created a Cardano-Swaps order.
     cswaps_changed: bool,
 }
 
@@ -1891,6 +1891,9 @@ impl ChainIndex for SundaeV4Indexer {
         // pool outputs read from it, and Create writes a new entry.
         let mut module_cache = self.module_configs.lock().await;
         let mut produced = ProducedOutputs::default();
+        // The parent body first, then each sub-transaction in body order.
+        // Every body's outputs are keyed by its own id. Spends below still
+        // read the parent body only (#114).
         self.scan_outputs(
             &tx,
             slot,
@@ -1899,6 +1902,16 @@ impl ChainIndex for SundaeV4Indexer {
             &mut changes,
             &mut produced,
         )?;
+        for sub_tx in &tx.sub_transactions() {
+            self.scan_outputs(
+                sub_tx,
+                slot,
+                state,
+                &mut module_cache,
+                &mut changes,
+                &mut produced,
+            )?;
+        }
         let ProducedOutputs {
             mut updated_pools,
             mut new_orders,
@@ -1909,6 +1922,13 @@ impl ChainIndex for SundaeV4Indexer {
             mut cswaps_changed,
         } = produced;
 
+        // These are the parent tx's inputs only. We can't simply add sub-txs
+        // inputs here because sub-tx redeemers point at positions in their own
+        // sorted input list. Mixing inputs from sub-txs with the parent's
+        // inputs would shift the positions of the inputs so the redeemers would
+        // match the wrong inputs. For now, we shouldn't be seeing orders spent
+        // in sub-txs so this should be enough until Sundae's scripts are
+        // PlutusV4.
         let mut spent_inputs = tx
             .inputs()
             .into_iter()
@@ -3174,5 +3194,106 @@ mod parse_order_tests {
             "the metadata datum resolves"
         );
         assert!(parse_order(&hashed, &datums, &constraint_hashes).is_err());
+    }
+}
+
+#[cfg(test)]
+mod sub_transaction_tests {
+    //! Dijkstra sub-transactions (#113). The fixture is Musashi transaction
+    //! ca89430c…, copied unchanged from sundae-portfolio
+    //! (functions/kinesis-v4-order/testdata), which took it from
+    //! sundae-go-utils at b6420b9. Its sub-transaction ede49f69… places an
+    //! order with an inline datum at output #0; the parent body places none.
+    //!
+    //! The test protocol has no execution config, so no order constraint
+    //! module is known and every order lands in `invalid_orders`. The reason
+    //! still tells that the datum decoded ("constraint decode: …").
+    use super::*;
+    use crate::persistence::{PersistenceConfig, connect};
+
+    const SUB_TX_ID: &str = "ede49f69c8e99d253d82b0b06d024be6435168cfeb1b960761370fe1bf5f8377";
+    /// The order spend script of the preview cs-launch deployment the
+    /// fixture's order was placed against.
+    const ORDER_SCRIPT_HASH: &str = "c323b9545afa6826b4121c048634ec168d78fa6f2349198169ff76f7";
+    const DATUM_DECODED: &str = "constraint decode:";
+
+    fn fixture() -> Vec<u8> {
+        hex::decode(include_str!("../../testdata/musashi-ca89430c.hex").trim()).unwrap()
+    }
+
+    fn protocol() -> SundaeV4Protocol {
+        let unused = ScriptHash::from([0u8; 28]);
+        SundaeV4Protocol {
+            pool_script_hash: unused,
+            order_script_hashes: vec![ORDER_SCRIPT_HASH.parse().unwrap()],
+            settings_script_hash: unused,
+            settings_nft: AssetClass::from_pair((vec![], vec![])),
+            pool_nft_policy: unused,
+            fee_settings_token: None,
+            starting_point: Point::Origin,
+            execution: None,
+            mempool: None,
+            blueprint: None,
+            network: Default::default(),
+        }
+    }
+
+    fn block(slot: u64) -> BlockInfo {
+        BlockInfo {
+            status: acropolis_common::BlockStatus::Volatile,
+            intent: acropolis_common::BlockIntent::none(),
+            slot,
+            number: slot,
+            hash: acropolis_common::BlockHash::new([0; 32]),
+            epoch: 0,
+            epoch_slot: 0,
+            new_epoch: false,
+            tip_slot: None,
+            timestamp: 0,
+            era: acropolis_common::Era::Dijkstra,
+            is_new_era: false,
+        }
+    }
+
+    /// Indexes `tx` in a block at slot 1000, on a fresh node, and returns the
+    /// invalid orders, as `(utxo, reason)`, and the valid ones.
+    async fn index(tx: &[u8]) -> (Vec<(String, String)>, Vec<String>) {
+        let persistence = connect(&PersistenceConfig::default()).await.unwrap();
+        let state = Arc::new(Mutex::new(SundaeV4HistoricalState::new()));
+        let (event_tx, _) = broadcast::channel(16);
+        let mut node = SundaeV4Indexer::new(
+            state.clone(),
+            event_tx,
+            protocol(),
+            2160,
+            persistence.indexer_dao("sundae_v4"),
+        );
+        node.load().await.unwrap();
+        let at = block(1000);
+        node.handle_block(&at).await.unwrap();
+        node.handle_onchain_tx_bytes(&at, tx).await.unwrap();
+        let history = state.lock().await;
+        let latest = history.latest();
+        (
+            latest.invalid_orders.iter().map(|o| (o.input.to_string(), o.reason.clone())).collect(),
+            latest.orders.iter().map(|o| o.input.to_string()).collect(),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_order_placed_in_a_sub_transaction_is_tracked_under_its_id() {
+        let (invalid, valid) = index(&fixture()).await;
+        assert!(valid.is_empty());
+        assert_eq!(invalid.len(), 1, "{invalid:?}");
+        let (utxo, reason) = &invalid[0];
+        assert_eq!(
+            utxo,
+            &format!("{SUB_TX_ID}#0"),
+            "keyed by the sub-transaction, not the parent"
+        );
+        assert!(
+            reason.starts_with(DATUM_DECODED),
+            "the inline datum decodes: {reason}"
+        );
     }
 }
