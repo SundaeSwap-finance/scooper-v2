@@ -1892,8 +1892,19 @@ impl ChainIndex for SundaeV4Indexer {
         let mut module_cache = self.module_configs.lock().await;
         let mut produced = ProducedOutputs::default();
         // The parent body first, then each sub-transaction in body order.
-        // Every body's outputs are keyed by its own id. Spends below still
-        // read the parent body only (#114).
+        // Every body's outputs are keyed by its own id. Sub-transaction
+        // outputs exist only if the whole transaction passed phase-2
+        // validation: a failed one produces only the parent's collateral
+        // return. Spends below still read the parent body only (#114).
+        // TODO: a phase-2 invalid transaction is still handled as valid for
+        // the parent body: its regular outputs are scanned and its regular
+        // inputs spent, where the ledger only consumes the collateral inputs
+        // and produces the collateral return.
+        let sub_transactions = if tx.is_valid() {
+            tx.sub_transactions()
+        } else {
+            vec![]
+        };
         self.scan_outputs(
             &tx,
             slot,
@@ -1902,7 +1913,7 @@ impl ChainIndex for SundaeV4Indexer {
             &mut changes,
             &mut produced,
         )?;
-        for sub_tx in &tx.sub_transactions() {
+        for sub_tx in &sub_transactions {
             self.scan_outputs(
                 sub_tx,
                 slot,
@@ -3258,20 +3269,28 @@ pub(crate) mod sub_transaction_tests {
         }
     }
 
-    /// Indexes `tx` in a block at slot 1000, on a fresh node, and returns the
-    /// invalid orders, as `(utxo, reason)`, and the valid ones.
-    async fn index(tx: &[u8]) -> (Vec<(String, String)>, Vec<String>) {
-        let persistence = connect(&PersistenceConfig::default()).await.unwrap();
+    /// A node on fresh state, loaded from `persistence`.
+    async fn start(
+        persistence: &dyn crate::persistence::Persistence,
+    ) -> (SundaeV4Indexer, Arc<Mutex<SundaeV4HistoricalState>>) {
         let state = Arc::new(Mutex::new(SundaeV4HistoricalState::new()));
         let (event_tx, _) = broadcast::channel(16);
-        let mut node = SundaeV4Indexer::new(
+        let mut indexer = SundaeV4Indexer::new(
             state.clone(),
             event_tx,
             protocol(),
             2160,
             persistence.indexer_dao("sundae_v4"),
         );
-        node.load().await.unwrap();
+        indexer.load().await.unwrap();
+        (indexer, state)
+    }
+
+    /// Indexes `tx` in a block at slot 1000 and returns the invalid orders,
+    /// as `(utxo, reason)`, and the valid ones.
+    async fn index(tx: &[u8]) -> (Vec<(String, String)>, Vec<String>) {
+        let persistence = connect(&PersistenceConfig::default()).await.unwrap();
+        let (mut node, state) = start(&*persistence).await;
         let at = block(1000);
         node.handle_block(&at).await.unwrap();
         node.handle_onchain_tx_bytes(&at, tx).await.unwrap();
@@ -3298,5 +3317,35 @@ pub(crate) mod sub_transaction_tests {
             reason.starts_with(DATUM_DECODED),
             "the inline datum decodes: {reason}"
         );
+    }
+
+    /// The persisted output is a Dijkstra-era output of the sub-transaction;
+    /// a restart must decode it and key it the same way.
+    #[tokio::test]
+    async fn a_sub_transaction_order_survives_a_restart() {
+        let persistence = connect(&PersistenceConfig::default()).await.unwrap();
+        let (mut node, _) = start(&*persistence).await;
+        let at = block(1000);
+        node.handle_block(&at).await.unwrap();
+        node.handle_onchain_tx_bytes(&at, &fixture()).await.unwrap();
+
+        let (_, state) = start(&*persistence).await;
+        let history = state.lock().await;
+        let reloaded: Vec<String> =
+            history.latest().invalid_orders.iter().map(|o| o.input.to_string()).collect();
+        assert_eq!(reloaded, vec![format!("{SUB_TX_ID}#0")]);
+    }
+
+    /// A transaction that fails phase-2 validation produces only the
+    /// parent's collateral return; its sub-transactions produce nothing.
+    #[tokio::test]
+    async fn a_failed_transaction_indexes_no_sub_transaction_output() {
+        let mut tx = fixture();
+        // The fixture ends with its phase-2 flag: true becomes false.
+        assert_eq!(tx.pop(), Some(0xf5));
+        tx.push(0xf4);
+        let (invalid, valid) = index(&tx).await;
+        assert!(invalid.is_empty(), "{invalid:?}");
+        assert!(valid.is_empty(), "{valid:?}");
     }
 }
