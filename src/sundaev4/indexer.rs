@@ -2210,6 +2210,7 @@ impl ChainIndex for SundaeV4Indexer {
                 events.push(IndexEvent::V4PoolCreated {
                     id: id.clone(),
                     pool: pool.clone(),
+                    tx_id: tx_id_hex.clone(),
                 });
             }
         }

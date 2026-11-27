@@ -65,7 +65,8 @@ pub struct ProtocolWatch {
 }
 
 /// What a mempool tx does to the protocol, as far as we can tell without
-/// executing it. `order_spends`/`pool_spends` resolve inputs against the
+/// executing it. Counts cover the parent body and its sub-transactions.
+/// `order_spends`/`pool_spends` resolve inputs against the
 /// indexer's current UTxO view, so a tx spending an order we've never seen
 /// (e.g. created and consumed within the same mempool window) undercounts —
 /// fine for observation, and phase 2's provisional store closes that gap.
@@ -88,8 +89,14 @@ impl TxClass {
     }
 }
 
-/// Visit every body of `tx`: the parent, then each sub-transaction.
-fn for_each_body(tx: &MultiEraTx, mut f: impl FnMut(&MultiEraTx)) {
+/// Visit every body of `tx` whose regular inputs and outputs take effect:
+/// the parent followed by each sub-transaction. A phase-2-failed transaction
+/// (`!tx.is_valid()`) spends only collateral inputs and produces only the
+/// parent's collateral return, so it yields no bodies.
+fn for_each_effective_body(tx: &MultiEraTx, mut f: impl FnMut(&MultiEraTx)) {
+    if !tx.is_valid() {
+        return;
+    }
     f(tx);
     for sub in &tx.sub_transactions() {
         f(sub);
@@ -97,9 +104,9 @@ fn for_each_body(tx: &MultiEraTx, mut f: impl FnMut(&MultiEraTx)) {
 }
 
 /// Classify a transaction against the protocol's addresses and the current
-/// known order/pool UTxO sets (each `(tx_hash, index)`). Order outputs count
-/// in every body; inputs are read from the parent only: Sundae's scripts are
-/// PlutusV3, which CIP-118 does not run in a sub-transaction.
+/// known order/pool UTxO sets (each `(tx_hash, index)`). Counts the outputs
+/// and inputs of the parent body and of every sub-transaction (empty when
+/// `tx` failed phase-2 validation).
 pub fn classify_tx(
     tx: &MultiEraTx,
     watch: &ProtocolWatch,
@@ -107,7 +114,7 @@ pub fn classify_tx(
     known_pool_inputs: &BTreeSet<(Vec<u8>, u64)>,
 ) -> TxClass {
     let mut class = TxClass::default();
-    for_each_body(tx, |body| {
+    for_each_effective_body(tx, |body| {
         for output in body.outputs() {
             let Ok(address) = output.address() else {
                 continue;
@@ -120,16 +127,18 @@ pub fn classify_tx(
                 class.order_creates += 1;
             }
         }
+
+        for input in body.inputs() {
+            let key = (input.hash().to_vec(), input.index());
+            if known_order_inputs.contains(&key) {
+                class.order_spends += 1;
+            }
+            if known_pool_inputs.contains(&key) {
+                class.pool_spends += 1;
+            }
+        }
     });
-    for input in tx.inputs() {
-        let key = (input.hash().to_vec(), input.index());
-        if known_order_inputs.contains(&key) {
-            class.order_spends += 1;
-        }
-        if known_pool_inputs.contains(&key) {
-            class.pool_spends += 1;
-        }
-    }
+
     class
 }
 
@@ -260,7 +269,9 @@ impl ProvisionalState {
         };
         effects.gone = gone;
         for input in &effects.created_orders {
-            if let Some(p) = orders.get_mut(input) {
+            if let Some(p) = orders.get_mut(input)
+                && p.source_tx.as_slice() == tx_hash
+            {
                 p.gone = gone;
             }
         }
@@ -274,13 +285,20 @@ impl ProvisionalState {
     }
 
     /// Remove a tx's effects entirely (confirmed in a block, or evicted).
-    /// Returns the order inputs it had created, for logging.
+    /// Returns the order inputs actually removed (skipping any whose ownership
+    /// moved to a replacement parent carrying the same sub-transaction).
     pub fn remove_tx(&mut self, tx_hash: &[u8]) -> Vec<crate::cardano_types::TransactionInput> {
         let Some(effects) = self.by_tx.remove(tx_hash) else {
             return Vec::new();
         };
-        for input in &effects.created_orders {
-            self.orders.remove(input);
+        let mut removed = Vec::new();
+        for input in effects.created_orders {
+            // Only remove if WE are still the owning parent (a replacement
+            // parent carrying the same sub-transaction may have superseded us).
+            if self.orders.get(&input).map(|p| p.source_tx.as_slice()) == Some(tx_hash) {
+                self.orders.remove(&input);
+                removed.push(input);
+            }
         }
         for input in &effects.spent_orders {
             // Only clear the mark if WE set it (a later tx may have re-spent).
@@ -293,7 +311,7 @@ impl ProvisionalState {
                 self.pools.remove(ident);
             }
         }
-        effects.created_orders
+        removed
     }
 
     /// Orders currently eligible for chained dispatch, with their parent tx.
@@ -376,7 +394,7 @@ pub fn provisional_orders_from_tx(
     Arc<crate::sundaev4::SundaeV4Order>,
 )> {
     let mut out = Vec::new();
-    for_each_body(tx, |body| {
+    for_each_effective_body(tx, |body| {
         out.extend(provisional_orders_from_body(body, watch, slot));
     });
     out
@@ -453,6 +471,11 @@ fn provisional_orders_from_body(
 /// (a scoop can't change a pool's module) and record which UTxO the
 /// foreign tx spent. Pools we don't already know are skipped — a pool
 /// *creation* in the mempool waits for its block.
+///
+/// Covers the parent body and its sub-transactions; each prediction is keyed
+/// by the id of the body that produced it. Under CIP-118 value conservation is
+/// per-body, so the body recreating a pool must itself spend the known pool
+/// input.
 pub fn pool_predictions_from_tx(
     tx: &MultiEraTx,
     watch: &ProtocolWatch,
@@ -470,60 +493,63 @@ pub fn pool_predictions_from_tx(
     crate::cardano_types::TransactionInput,
 )> {
     use plutus_parser::AsPlutus;
-    let tx_hash = tx.hash();
-    let spent: BTreeSet<(Vec<u8>, u64)> =
-        tx.inputs().iter().map(|i| (i.hash().to_vec(), i.index())).collect();
     let mut out = Vec::new();
-    for (idx, output) in tx.outputs().iter().enumerate() {
-        let Ok(address) = output.address() else {
-            continue;
-        };
-        let pallas_addresses::Address::Shelley(shelley) = address else {
-            continue;
-        };
-        if shelley.payment().as_hash() != &watch.pool_script_hash {
-            continue;
-        }
-        let converted = crate::cardano_types::convert_txo(output);
-        let datum_pd = match &converted.datum {
-            crate::cardano_types::RawDatum::Inline(d) => d.clone(),
-            _ => continue,
-        };
-        let pool_datum: crate::sundaev4::PoolDatum = match AsPlutus::from_plutus(datum_pd) {
-            Ok(d) => d,
-            Err(e) => {
-                debug!(tx = %hex::encode(tx_hash), idx, error = %e, "mempool pool output datum did not parse");
+    for_each_effective_body(tx, |body| {
+        let tx_hash = body.hash();
+        let spent: BTreeSet<(Vec<u8>, u64)> =
+            body.inputs().iter().map(|i| (i.hash().to_vec(), i.index())).collect();
+        for (idx, output) in body.outputs().iter().enumerate() {
+            let Ok(address) = output.address() else {
+                continue;
+            };
+            let pallas_addresses::Address::Shelley(shelley) = address else {
+                continue;
+            };
+            if shelley.payment().as_hash() != &watch.pool_script_hash {
                 continue;
             }
-        };
-        let ident = pool_datum.identifier.clone();
-        let Some((old_input, old_pool)) = pool_context.get(&ident) else {
-            debug!(tx = %hex::encode(tx_hash), pool = %ident, "mempool pool output for unknown pool; deferring to confirmation");
-            continue;
-        };
-        // Sanity: the tx must actually spend the pool UTxO we know about —
-        // otherwise this is a chain we can't see the base of.
-        if !spent.contains(&(
-            old_input.0.transaction_id.as_ref().to_vec(),
-            old_input.0.index,
-        )) {
-            debug!(tx = %hex::encode(tx_hash), pool = %ident, "mempool pool output doesn't spend the known pool input; skipping");
-            continue;
+            let converted = crate::cardano_types::convert_txo(output);
+            let datum_pd = match &converted.datum {
+                crate::cardano_types::RawDatum::Inline(d) => d.clone(),
+                _ => continue,
+            };
+            let pool_datum: crate::sundaev4::PoolDatum = match AsPlutus::from_plutus(datum_pd) {
+                Ok(d) => d,
+                Err(e) => {
+                    debug!(tx = %hex::encode(tx_hash), idx, error = %e, "mempool pool output datum did not parse");
+                    continue;
+                }
+            };
+            let ident = pool_datum.identifier.clone();
+            let Some((old_input, old_pool)) = pool_context.get(&ident) else {
+                debug!(tx = %hex::encode(tx_hash), pool = %ident, "mempool pool output for unknown pool; deferring to confirmation");
+                continue;
+            };
+            // Sanity: the body must actually spend the pool UTxO we know about —
+            // otherwise this is a chain we can't see the base of (or an
+            // unauthenticated output in another body).
+            if !spent.contains(&(
+                old_input.0.transaction_id.as_ref().to_vec(),
+                old_input.0.index,
+            )) {
+                debug!(tx = %hex::encode(tx_hash), pool = %ident, "mempool pool output doesn't spend the known pool input; skipping");
+                continue;
+            }
+            out.push((
+                ident,
+                Arc::new(crate::sundaev4::SundaeV4Pool {
+                    input: crate::cardano_types::TransactionInput::new(tx_hash, idx as u64),
+                    address: converted.address.to_vec(),
+                    value: converted.value,
+                    pool_datum,
+                    pool_type: old_pool.pool_type.clone(),
+                    slot,
+                    fee_split_config: old_pool.fee_split_config.clone(),
+                }),
+                old_input.clone(),
+            ));
         }
-        out.push((
-            ident,
-            Arc::new(crate::sundaev4::SundaeV4Pool {
-                input: crate::cardano_types::TransactionInput::new(tx_hash, idx as u64),
-                address: converted.address.to_vec(),
-                value: converted.value,
-                pool_datum,
-                pool_type: old_pool.pool_type.clone(),
-                slot,
-                fee_split_config: old_pool.fee_split_config.clone(),
-            }),
-            old_input.clone(),
-        ));
-    }
+    });
     out
 }
 
@@ -668,6 +694,23 @@ async fn monitor_loop(
     }
 }
 
+/// Known order inputs spent by `tx` or any of its effective sub-transactions.
+fn spent_order_inputs(
+    tx: &MultiEraTx,
+    known_order_inputs: &BTreeSet<(Vec<u8>, u64)>,
+) -> Vec<crate::cardano_types::TransactionInput> {
+    let mut spent = Vec::new();
+    for_each_effective_body(tx, |body| {
+        spent.extend(
+            body.inputs()
+                .iter()
+                .filter(|i| known_order_inputs.contains(&(i.hash().to_vec(), i.index())))
+                .map(|i| crate::cardano_types::TransactionInput::new(*i.hash(), i.index())),
+        );
+    });
+    spent
+}
+
 /// Decode a mempool transaction in the era the node reports for it
 /// (hard-fork index; pallas tags are one higher).
 fn decode_mempool_tx(era: u8, raw: &[u8]) -> anyhow::Result<MultiEraTx<'_>> {
@@ -788,12 +831,8 @@ async fn watch_mempool(
                 } else {
                     Vec::new()
                 };
-                let spent: Vec<crate::cardano_types::TransactionInput> = if class.order_spends > 0 {
-                    tx.inputs()
-                        .iter()
-                        .filter(|i| known_order_inputs.contains(&(i.hash().to_vec(), i.index())))
-                        .map(|i| crate::cardano_types::TransactionInput::new(*i.hash(), i.index()))
-                        .collect()
+                let spent = if class.order_spends > 0 {
+                    spent_order_inputs(&tx, &known_order_inputs)
                 } else {
                     Vec::new()
                 };
@@ -878,6 +917,28 @@ async fn watch_mempool(
     }
 }
 
+/// The top-level txs an indexer event batch confirms. Every v4 event carries
+/// the containing top-level transaction hash (`tx_id`), even when an output
+/// was created inside a Dijkstra sub-transaction. A set, so a parent
+/// confirmed by several events is retired once.
+fn confirmed_top_level_txs(batch: &[IndexEvent]) -> BTreeSet<Vec<u8>> {
+    let mut confirmed = BTreeSet::new();
+    for event in batch {
+        let tx_id = match event {
+            IndexEvent::V4OrderCreated { tx_id, .. }
+            | IndexEvent::V4PoolCreated { tx_id, .. }
+            | IndexEvent::V4PoolUpdated { tx_id, .. }
+            | IndexEvent::V4OrderScooped { tx_id, .. }
+            | IndexEvent::V4OrderCancelled { tx_id, .. } => tx_id,
+            _ => continue,
+        };
+        if let Ok(hash) = hex::decode(tx_id) {
+            confirmed.insert(hash);
+        }
+    }
+    confirmed
+}
+
 /// Match indexer events (block-confirmed order creations, pool updates,
 /// scoops, cancellations) against mempool-seen txs to measure lead time, and
 /// sweep out entries that vanished without confirming (evictions).
@@ -900,25 +961,8 @@ async fn correlate_confirmations(
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 };
-                let mut confirmed: Vec<Vec<u8>> = Vec::new();
-                for event in &batch {
-                    match event {
-                        IndexEvent::V4PoolCreated { pool, .. }
-                        | IndexEvent::V4PoolUpdated { pool, .. } => {
-                            confirmed.push(pool.input.0.transaction_id.as_ref().to_vec());
-                        }
-                        IndexEvent::V4OrderCreated { tx_id, .. }
-                        | IndexEvent::V4OrderScooped { tx_id, .. }
-                        | IndexEvent::V4OrderCancelled { tx_id, .. } => {
-                            if let Ok(hash) = hex::decode(tx_id) {
-                                confirmed.push(hash);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
                 let mut seen_map = seen.lock().unwrap();
-                for hash in confirmed {
+                for hash in confirmed_top_level_txs(&batch) {
                     // Confirmed: the indexer now carries this tx's orders, so
                     // the provisional copies retire silently (dedupe).
                     if let Some(p) = &provisional {
@@ -1406,10 +1450,25 @@ mod tests {
         let dijkstra_era = (u16::from(Era::Dijkstra) - 1) as u8;
         let tx = decode_mempool_tx(dijkstra_era, &mempool_raw).expect("mempool Dijkstra decodes");
 
+        let subs = tx.sub_transactions();
+        let sub_inputs = subs[0].inputs();
+        let sub_input = &sub_inputs[0];
+        let order_inputs: BTreeSet<(Vec<u8>, u64)> =
+            [(sub_input.hash().to_vec(), sub_input.index())].into();
         let watch = musashi_watch();
 
-        let class = classify_tx(&tx, &watch, &BTreeSet::new(), &BTreeSet::new());
+        let class = classify_tx(&tx, &watch, &order_inputs, &BTreeSet::new());
         assert_eq!(class.order_creates, 1, "the sub-transaction's order output");
+        assert_eq!(class.order_spends, 1, "the sub-transaction's input");
+
+        let spent = spent_order_inputs(&tx, &order_inputs);
+        assert_eq!(
+            spent,
+            vec![crate::cardano_types::TransactionInput::new(
+                *sub_input.hash(),
+                sub_input.index()
+            )]
+        );
 
         let parsed = provisional_orders_from_tx(&tx, &watch, 42);
         assert_eq!(parsed.len(), 1);
@@ -1423,5 +1482,122 @@ mod tests {
             order.constraint,
             crate::sundaev4::Constraint::Swap { .. }
         ));
+    }
+
+    fn seen_tx() -> SeenTx {
+        SeenTx {
+            seen_at: Instant::now(),
+            class: TxClass::default(),
+            gone_at: None,
+        }
+    }
+
+    /// A sub-transaction's order carries the sub-transaction's UTxO id while
+    /// `V4OrderCreated::tx_id` carries the containing top-level parent hash.
+    /// Confirming the order retires the parent once (even across multiple
+    /// bodies).
+    #[test]
+    fn confirming_a_sub_transaction_order_confirms_its_parent() {
+        let bytes = sub_transaction_tests::fixture();
+        let tx = MultiEraTx::decode(&bytes).unwrap();
+        let parent = tx.hash().to_vec();
+        let parent_hex = hex::encode(&parent);
+        let sub = tx.sub_transactions()[0].hash().to_vec();
+        let created = provisional_orders_from_tx(&tx, &musashi_watch(), 42);
+        let order = created[0].1.clone();
+        assert_eq!(order.input.0.transaction_id.to_vec(), sub);
+
+        let mut provisional = ProvisionalState::default();
+        provisional.note_tx(parent.clone(), created, Vec::new(), Vec::new());
+        let mut seen = SeenMap::default();
+        seen.insert(parent.clone(), seen_tx());
+
+        // Both a sub-tx event and a parent event deduplicate to one parent retirement.
+        let parent_order = Arc::new(crate::sundaev4::SundaeV4Order {
+            input: crate::cardano_types::TransactionInput::new(tx.hash(), 0),
+            address: order.address.clone(),
+            value: order.value.clone(),
+            datum: order.datum.clone(),
+            constraint: order.constraint.clone(),
+            slot: order.slot,
+        });
+        let batch = [
+            IndexEvent::V4OrderCreated {
+                order,
+                tx_id: parent_hex.clone(),
+            },
+            IndexEvent::V4OrderCreated {
+                order: parent_order,
+                tx_id: parent_hex,
+            },
+        ];
+        let confirmed = confirmed_top_level_txs(&batch);
+        assert_eq!(confirmed, [parent.clone()].into());
+
+        for hash in confirmed {
+            assert_eq!(provisional.remove_tx(&hash).len(), 1);
+            assert!(seen.remove(&hash).is_some());
+        }
+        assert_eq!(provisional.counts(), (0, 0));
+        assert!(seen.is_empty());
+    }
+
+    /// CIP-118 sponsor replacement: a sub-transaction wrapped in `parent_1`
+    /// is re-wrapped in `parent_2`. Suspending or sweeping the stale `parent_1`
+    /// must not clobber `parent_2`'s live order (and must not report removed
+    /// orders that would trigger a spurious eviction cascade); conversely, if
+    /// `parent_1` confirms on-chain, `parent_2` is not falsely retired as
+    /// confirmed.
+    #[test]
+    fn sponsor_replacement_keeps_ownership_and_correlates_the_winning_parent() {
+        let bytes = sub_transaction_tests::fixture();
+        let tx = MultiEraTx::decode(&bytes).unwrap();
+        let created = provisional_orders_from_tx(&tx, &musashi_watch(), 42);
+        let order = created[0].1.clone();
+        let (parent_1, parent_2) = (vec![0xc1; 32], vec![0xc2; 32]);
+
+        let mut seen = SeenMap::default();
+        let mut provisional = ProvisionalState::default();
+        seen.insert(parent_1.clone(), seen_tx());
+        provisional.note_tx(parent_1.clone(), created.clone(), Vec::new(), Vec::new());
+
+        seen.insert(parent_2.clone(), seen_tx());
+        provisional.note_tx(parent_2.clone(), created.clone(), Vec::new(), Vec::new());
+
+        // `parent_1` leaves the mempool and is later swept as evicted.
+        provisional.set_gone(&parent_1, true);
+        seen.retain(|hash, _| hash != &parent_1);
+        assert!(provisional.remove_tx(&parent_1).is_empty());
+
+        // `parent_2`'s order survives intact.
+        assert_eq!(provisional.dispatchable_orders().len(), 1);
+        assert_eq!(provisional.dispatchable_orders()[0].1, parent_2);
+
+        // Confirming `parent_2` retires `parent_2` and its order.
+        let confirmed = confirmed_top_level_txs(&[IndexEvent::V4OrderCreated {
+            order: order.clone(),
+            tx_id: hex::encode(&parent_2),
+        }]);
+        assert_eq!(confirmed, [parent_2.clone()].into());
+        for hash in confirmed {
+            assert_eq!(provisional.remove_tx(&hash).len(), 1);
+            assert!(seen.remove(&hash).is_some());
+        }
+        assert_eq!(provisional.counts(), (0, 0));
+
+        // Reverse race: `parent_1` lands on-chain while `parent_2` (which may
+        // carry other orders too) is still tracked — confirming `parent_1`
+        // retires `parent_1` only and leaves `parent_2` to evict normally.
+        seen.insert(parent_1.clone(), seen_tx());
+        seen.insert(parent_2.clone(), seen_tx());
+        let confirmed = confirmed_top_level_txs(&[IndexEvent::V4OrderCreated {
+            order,
+            tx_id: hex::encode(&parent_1),
+        }]);
+        assert_eq!(confirmed, [parent_1.clone()].into());
+        for hash in confirmed {
+            assert!(seen.remove(&hash).is_some());
+        }
+        assert!(seen.contains_key(&parent_2));
     }
 }
