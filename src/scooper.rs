@@ -81,9 +81,9 @@ pub struct Scooper {
     /// Loaded Cardano-Swaps runtime (None = integration disabled).
     v4_cardano_swaps: Option<crate::sundaev4::cardano_swaps::CardanoSwapsRuntime>,
     /// Cardano-Swaps orders our in-flight scoops already fill, with the
-    /// time we submitted; withheld from routing until the chain shows them
-    /// spent or the entry ages out.
-    cswaps_inflight: BTreeMap<TransactionInput, std::time::Instant>,
+    /// scoop's TTL slot; withheld from routing until the chain shows them
+    /// spent or the scoop expires.
+    cswaps_inflight: BTreeMap<TransactionInput, u64>,
     /// Foreign fills that failed to build, evaluate, or clear the floor,
     /// keyed by (order, pool) and holding the pool UTxO they were planned
     /// against. The pair is skipped until that pool UTxO changes.
@@ -748,7 +748,7 @@ impl Scooper {
                     // retires the entry silently instead), so its predicted
                     // pool state is never going to exist. Without this the
                     // pool stays pinned behind that prediction until TTL —
-                    // five minutes, since VALIDITY_RANGE went to 300.
+                    // `validity-range`, five minutes by default.
                     let own = <[u8; 32]>::try_from(tx_hash.as_slice())
                         .ok()
                         .map(|h| self.v4_chain_tracker.discard_by_tx_hash(&h.into()))
@@ -860,7 +860,11 @@ impl Scooper {
         // anchors everything that means "now", including the TTL.
         let tip_slot = v4_state.network_tip_slot.unwrap_or(v4_state.tip_slot);
         let current_slot = self.now_slot(tip_slot);
-        let validity = crate::sundaev4::tx_builder::ValidityWindow::new(tip_slot, current_slot);
+        let validity = crate::sundaev4::tx_builder::ValidityWindow::new(
+            tip_slot,
+            current_slot,
+            exec.validity_range,
+        );
 
         // Select collateral. Must cover total_collateral (= final tx_fee * 1.5)
         // plus min UTxO on the collateral return output. We size against
@@ -1509,14 +1513,9 @@ impl Scooper {
         let mut n_confirmed_added = 0u32;
         let mut n_provisional_added = 0u32;
 
-        // In-flight exclusions age out well after any validity window, or
-        // as soon as the chain shows the order spent.
-        {
-            let ttl = std::time::Duration::from_secs(600);
-            self.cswaps_inflight.retain(|oref, t| {
-                t.elapsed() < ttl && v4_state.cardano_swaps.orders.contains_key(oref)
-            });
-        }
+        self.cswaps_inflight.retain(|oref, ttl| {
+            current_slot <= *ttl && v4_state.cardano_swaps.orders.contains_key(oref)
+        });
         let cswaps_snapshot = self.cardano_swaps_snapshot(&v4_state, &exec);
         let mut conversion_edges = crate::sundaev4::conversions::routable_edges(&exec.conversions);
         if let Some(snap) = &cswaps_snapshot {
@@ -2709,8 +2708,11 @@ impl Scooper {
         // be stale. Wall clock moves even when the tip doesn't, so this is
         // where a long search pass actually buys back its TTL.
         let tip_slot = v4_state.network_tip_slot.unwrap_or(v4_state.tip_slot);
-        let validity =
-            crate::sundaev4::tx_builder::ValidityWindow::new(tip_slot, self.now_slot(tip_slot));
+        let validity = crate::sundaev4::tx_builder::ValidityWindow::new(
+            tip_slot,
+            self.now_slot(tip_slot),
+            exec.validity_range,
+        );
 
         // Build → evaluate → rebuild with exact budgets.
         //
@@ -3210,7 +3212,7 @@ impl Scooper {
                     )
                 {
                     if let Some(oref) = crate::sundaev4::cardano_swaps::order_from_key(key) {
-                        self.cswaps_inflight.insert(oref, std::time::Instant::now());
+                        self.cswaps_inflight.insert(oref, final_tx.ttl);
                     }
                 }
                 self.metrics.batches_submitted.fetch_add(1, Ordering::Relaxed);

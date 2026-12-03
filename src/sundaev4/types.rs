@@ -1818,6 +1818,15 @@ pub struct ScooperExecution {
     /// (conservative; the real fee is known only after building).
     #[serde(default = "default_partial_fill_fee_estimate")]
     pub partial_fill_fee_estimate: u64,
+    /// How long a scoop stays valid, in slots, from wall clock. Default and
+    /// minimum: [`crate::sundaev4::tx_builder::DEFAULT_VALIDITY_RANGE`]. Only
+    /// meant to be raised, when congestion delays inclusion past the default.
+    #[serde(default = "default_validity_range")]
+    pub validity_range: u64,
+}
+
+fn default_validity_range() -> u64 {
+    crate::sundaev4::tx_builder::DEFAULT_VALIDITY_RANGE
 }
 
 fn default_partial_fill_fee_estimate() -> u64 {
@@ -1858,6 +1867,16 @@ impl ScooperExecution {
         anyhow::ensure!(
             !self.scooper_secret_key.is_empty(),
             "scooper-secret-key or scooper-secret-key-file must be set"
+        );
+        Ok(())
+    }
+
+    pub fn check_validity_range(&self) -> anyhow::Result<()> {
+        let min = crate::sundaev4::tx_builder::DEFAULT_VALIDITY_RANGE;
+        anyhow::ensure!(
+            self.validity_range >= min,
+            "validity-range is {} slots, must be at least {min}",
+            self.validity_range
         );
         Ok(())
     }
