@@ -400,12 +400,8 @@ impl SundaeV4Indexer {
                     );
                 }
                 "order" => {
-                    match output.datum.try_parse::<crate::sundaev4::OrderDatum>(&datums).and_then(
-                        |datum| {
-                            crate::sundaev4::decode_order_constraint(&datum, &constraint_hashes)
-                                .map(|c| (datum, c))
-                        },
-                    ) {
+                    let parsed = parse_order(&output.datum, &datums, &constraint_hashes);
+                    match parsed {
                         Ok((datum, constraint)) => {
                             state.orders.push(Arc::new(SundaeV4Order {
                                 input: txo.txo_id,
@@ -427,12 +423,8 @@ impl SundaeV4Indexer {
                     }
                 }
                 "invalid_order" => {
-                    match output.datum.try_parse::<crate::sundaev4::OrderDatum>(&datums).and_then(
-                        |datum| {
-                            crate::sundaev4::decode_order_constraint(&datum, &constraint_hashes)
-                                .map(|c| (datum, c))
-                        },
-                    ) {
+                    let parsed = parse_order(&output.datum, &datums, &constraint_hashes);
+                    match parsed {
                         Ok((datum, constraint)) => {
                             state.orders.push(Arc::new(SundaeV4Order {
                                 input: txo.txo_id,
@@ -1289,6 +1281,31 @@ pub fn extract_fee_split_config_for_pool_from_tx(
     }
 }
 
+/// Decodes an order output's datum and its constraint. The datum must be
+/// inline: the v4 order validator and the constraint validators read the
+/// order input's datum with `expect InlineDatum`, so an order with a datum hash
+/// cannot be scooped, even when its datum resolves from the witness set or
+/// the 103251 metadata label. The tx builder hands the evaluator every order
+/// input with an inline datum, so such an order would pass local evaluation
+/// and fail only at the node. See
+/// <https://github.com/SundaeSwap-finance/sundae-v4/blob/main/validators/order.ak>
+/// and
+/// <https://github.com/SundaeSwap-finance/sundae-v4/blob/main/lib/order_lib.ak>.
+fn parse_order(
+    datum: &cardano_types::RawDatum,
+    datums: &crate::datum_lookup::ScopedDatumLookup,
+    constraint_hashes: &crate::sundaev4::ConstraintHashes,
+) -> Result<(crate::sundaev4::OrderDatum, crate::sundaev4::Constraint), String> {
+    if !matches!(datum, cardano_types::RawDatum::Inline(_)) {
+        return Err(
+            "order datum is not inline; the order validator requires an inline datum".into(),
+        );
+    }
+    let od = datum.try_parse::<crate::sundaev4::OrderDatum>(datums)?;
+    let constraint = crate::sundaev4::decode_order_constraint(&od, constraint_hashes)?;
+    Ok((od, constraint))
+}
+
 impl SundaeV4Indexer {
     /// Scans the outputs one transaction body produces: pools, orders,
     /// settings, wallet and reference UTxOs. Every output is keyed by
@@ -1574,12 +1591,7 @@ impl SundaeV4Indexer {
             {
                 let this_input = TransactionInput::new(this_tx_hash, ix as u64);
                 let tx_out = cardano_types::convert_txo(output);
-                match tx_out.datum.try_parse::<crate::sundaev4::OrderDatum>(&datums).and_then(
-                    |datum| {
-                        crate::sundaev4::decode_order_constraint(&datum, &constraint_hashes)
-                            .map(|c| (datum, c))
-                    },
-                ) {
+                match parse_order(&tx_out.datum, &datums, &constraint_hashes) {
                     Ok((od, constraint)) => {
                         changes.created_txos.push(PersistedTxo {
                             txo_id: this_input.clone(),
@@ -3129,5 +3141,35 @@ mod boundary_block_replay_tests {
             orders.len()
         );
         assert_eq!(orders.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod parse_order_tests {
+    use super::*;
+    use crate::cardano_types::RawDatum;
+    use crate::datum_lookup::DatumLookup;
+    use crate::sundaev4::test_harness::*;
+
+    /// The same order datum is scoopable inline and not by hash, even when
+    /// the hash resolves from a metadata datum (as v3 orders do).
+    #[test]
+    fn an_order_with_a_datum_hash_is_not_scoopable() {
+        let env = TestEnv::from_blueprint_file(PREVIEW_FIXTURE);
+        let constraint_hashes =
+            crate::sundaev4::ConstraintHashes::from_scripts(&env.exec.module_scripts);
+        let datum = make_order(token_a(), 10_000_000, token_b(), 1, 1).datum.clone().to_plutus();
+        let bytes = minicbor::to_vec(&datum).unwrap();
+        let hashed = RawDatum::Hash(Hasher::<256>::hash(&bytes));
+        let mut lookup = DatumLookup::default();
+        lookup.add_metadata_datum((bytes, datum.clone()));
+        let datums = lookup.for_persisted_txo(None);
+
+        assert!(parse_order(&RawDatum::Inline(datum), &datums, &constraint_hashes).is_ok());
+        assert!(
+            hashed.plutus_data(&datums).is_some(),
+            "the metadata datum resolves"
+        );
+        assert!(parse_order(&hashed, &datums, &constraint_hashes).is_err());
     }
 }

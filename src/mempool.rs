@@ -347,9 +347,11 @@ impl ProvisionalState {
 /// Parse the order-address outputs of a mempool tx into dispatchable orders.
 /// Returns only outputs whose datum decodes into a known constraint shape —
 /// anything else is logged and skipped (same tolerance as the indexer).
-/// Datum resolution covers inline datums and the tx's own witness set;
-/// metadata-posted datums are not resolvable here, and such orders simply
-/// wait for block confirmation (the indexer handles them).
+/// Only inline datums count: the v4 order validator reads the order input's
+/// datum with `expect InlineDatum`
+/// (<https://github.com/SundaeSwap-finance/sundae-v4/blob/main/validators/order.ak>),
+/// so an order with a datum hash cannot be
+/// scooped wherever its datum is posted (the indexer marks it invalid).
 pub fn provisional_orders_from_tx(
     tx: &MultiEraTx,
     watch: &ProtocolWatch,
@@ -360,16 +362,6 @@ pub fn provisional_orders_from_tx(
 )> {
     use plutus_parser::AsPlutus;
     let tx_hash = tx.hash();
-    let witness_datums: BTreeMap<pallas_primitives::DatumHash, pallas_primitives::PlutusData> = tx
-        .plutus_data()
-        .iter()
-        .map(|d| {
-            (
-                pallas_crypto::hash::Hasher::<256>::hash(d.raw_cbor()),
-                d.clone().unwrap(),
-            )
-        })
-        .collect();
     let mut out = Vec::new();
     for (idx, output) in tx.outputs().iter().enumerate() {
         let Ok(address) = output.address() else {
@@ -384,13 +376,10 @@ pub fn provisional_orders_from_tx(
         let converted = crate::cardano_types::convert_txo(output);
         let datum_pd = match &converted.datum {
             crate::cardano_types::RawDatum::Inline(d) => d.clone(),
-            crate::cardano_types::RawDatum::Hash(h) => match witness_datums.get(h) {
-                Some(d) => d.clone(),
-                None => {
-                    debug!(tx = %hex::encode(tx_hash), idx, "mempool order datum by hash, not in witness set; deferring to confirmation");
-                    continue;
-                }
-            },
+            crate::cardano_types::RawDatum::Hash(_) => {
+                debug!(tx = %hex::encode(tx_hash), idx, "mempool order datum is a hash, not inline; not scoopable");
+                continue;
+            }
             crate::cardano_types::RawDatum::None => continue,
         };
         let datum: crate::sundaev4::OrderDatum = match AsPlutus::from_plutus(datum_pd) {
@@ -1197,6 +1186,62 @@ mod tests {
     #[test]
     fn parse_provisional_order_from_tx() {
         use crate::bigint::BigInt;
+
+        let (cbor, watch) = partial_fill_scoop_tx();
+        let tx = MultiEraTx::decode(&cbor).expect("tx decodes");
+        let parsed = provisional_orders_from_tx(&tx, &watch, 42);
+        assert_eq!(
+            parsed.len(),
+            1,
+            "continuation parses as one provisional order"
+        );
+        let (input, cont) = &parsed[0];
+        assert_eq!(input.0.transaction_id.as_ref(), tx.hash().as_ref());
+        assert_eq!(cont.slot, 42);
+        match &cont.constraint {
+            crate::sundaev4::Constraint::Swap {
+                remaining_offered,
+                original_offered,
+                ..
+            } => {
+                assert_eq!(*original_offered, BigInt::from(400_000_000u64));
+                assert_eq!(*remaining_offered, BigInt::from(300_000_000u64));
+            }
+            other => panic!("expected swap constraint, got {other:?}"),
+        }
+    }
+
+    /// The same continuation with its datum by hash, the datum in the
+    /// witness set. The v4 order validator requires an inline datum
+    /// (`expect InlineDatum`), so the order is not dispatchable.
+    #[test]
+    fn a_mempool_order_with_a_datum_hash_is_not_dispatchable() {
+        use pallas_codec::utils::NonEmptySet;
+        use pallas_primitives::conway;
+
+        let (cbor, watch) = partial_fill_scoop_tx();
+        let mut tx: conway::Tx = minicbor::decode(&cbor).expect("tx decodes");
+        for output in tx.transaction_body.outputs.iter_mut() {
+            if let conway::PseudoTransactionOutput::PostAlonzo(o) = output
+                && let Some(conway::PseudoDatumOption::Data(d)) = &o.datum_option
+            {
+                let datum = d.0.clone();
+                let hash = pallas_crypto::hash::Hasher::<256>::hash(
+                    &minicbor::to_vec(&datum).expect("datum encodes"),
+                );
+                o.datum_option = Some(conway::PseudoDatumOption::Hash(hash));
+                tx.transaction_witness_set.plutus_data = NonEmptySet::from_vec(vec![datum]);
+            }
+        }
+        let cbor = minicbor::to_vec(&tx).expect("tx encodes");
+        let tx = MultiEraTx::decode(&cbor).expect("tx decodes");
+        assert!(provisional_orders_from_tx(&tx, &watch, 42).is_empty());
+    }
+
+    /// A partial-fill scoop built by the real pipeline, and the watch that
+    /// classifies it.
+    fn partial_fill_scoop_tx() -> (Vec<u8>, ProtocolWatch) {
+        use crate::bigint::BigInt;
         use crate::sundaev4::accumulator::Accumulator;
         use crate::sundaev4::router;
         use crate::sundaev4::test_harness::*;
@@ -1225,7 +1270,6 @@ mod tests {
         let (build, _eval) =
             env.build_and_eval_plan(&plan, &settings, 1000).expect("partial fill builds");
 
-        let tx = MultiEraTx::decode(&build.cbor).expect("tx decodes");
         let watch = ProtocolWatch {
             pool_script_hash: env.exec.module_scripts.pool.hash,
             order_script_hashes: vec![env.exec.module_scripts.order.hash],
@@ -1233,26 +1277,7 @@ mod tests {
                 &env.exec.module_scripts,
             ),
         };
-        let parsed = provisional_orders_from_tx(&tx, &watch, 42);
-        assert_eq!(
-            parsed.len(),
-            1,
-            "continuation parses as one provisional order"
-        );
-        let (input, cont) = &parsed[0];
-        assert_eq!(input.0.transaction_id.as_ref(), tx.hash().as_ref());
-        assert_eq!(cont.slot, 42);
-        match &cont.constraint {
-            crate::sundaev4::Constraint::Swap {
-                remaining_offered,
-                original_offered,
-                ..
-            } => {
-                assert_eq!(*original_offered, BigInt::from(400_000_000u64));
-                assert_eq!(*remaining_offered, BigInt::from(300_000_000u64));
-            }
-            other => panic!("expected swap constraint, got {other:?}"),
-        }
+        (build.cbor, watch)
     }
 
     /// A scoop tx built by the real pipeline must classify as spending its
