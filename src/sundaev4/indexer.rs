@@ -1289,84 +1289,22 @@ pub fn extract_fee_split_config_for_pool_from_tx(
     }
 }
 
-#[async_trait]
-impl ChainIndex for SundaeV4Indexer {
-    fn name(&self) -> String {
-        "sundae-v4".to_string()
-    }
-
-    async fn handle_block(&mut self, info: &BlockInfo) -> Result<()> {
-        if info.slot < self.loaded_slot {
-            // Block already covered by load(). Update network tip and emit
-            // TipAdvanced so the scooper can detect sync progress, but skip
-            // the state mutation that would fail with "cannot update slot".
-            let mut history = self.state.lock().await;
-            let state = history.update_slot(self.loaded_slot)?;
-            if let Some(tip) = info.tip_slot {
-                state.network_tip_slot = Some(tip);
-            }
-            self.tip_event_counter += 1;
-            let at_tip = state.network_tip_slot.is_some_and(|net| self.loaded_slot + 10 >= net);
-            if at_tip || self.tip_event_counter.is_multiple_of(100) {
-                let _ = self.event_tx.send((
-                    info.slot,
-                    vec![IndexEvent::TipAdvanced {
-                        slot: info.slot,
-                        network_tip_slot: info.tip_slot,
-                    }],
-                ));
-            }
-            return Ok(());
-        }
-
-        let mut history = self.state.lock().await;
-        let state = history.update_slot(info.slot)?;
-        state.tip_slot = info.slot;
-        if let Some(tip) = info.tip_slot {
-            state.network_tip_slot = Some(tip);
-        }
-        // Throttle tip events: every 100 blocks while syncing, every block once synced.
-        self.tip_event_counter += 1;
-        let at_tip = state.network_tip_slot.is_some_and(|net| info.slot + 10 >= net);
-        if at_tip || self.tip_event_counter.is_multiple_of(100) {
-            let _ = self.event_tx.send((
-                info.slot,
-                vec![IndexEvent::TipAdvanced {
-                    slot: info.slot,
-                    network_tip_slot: info.tip_slot,
-                }],
-            ));
-        }
-        Ok(())
-    }
-
-    async fn handle_onchain_tx_bytes(&mut self, info: &BlockInfo, raw_tx: &[u8]) -> Result<()> {
-        if info.slot < self.loaded_slot {
-            return Ok(());
-        }
-        let slot = info.slot;
-        let tx = MultiEraTx::decode(raw_tx)?;
-        let this_tx_hash = tx.hash();
-        trace!("v4: Ingesting tx: {}", hex::encode(this_tx_hash));
-        let mut history = self.state.lock().await;
-
-        let mut updated_pools = BTreeMap::new();
-        let mut new_orders = vec![];
-        let mut new_invalid_orders = vec![];
-        let mut new_settings = None;
-        // (token_name, OrderConfigEntry) — newly-discovered OrderConfig
-        // settings entries in this tx.
-        let mut new_fee_settings: Option<Arc<crate::sundaev4::types::SundaeV4FeeSettings>> = None;
-        let mut new_order_configs: Vec<(Vec<u8>, Arc<SundaeV4OrderConfig>)> = vec![];
-        let mut changes = TxChanges::new(info.slot, info.number);
-        let mut events: Vec<IndexEvent> = vec![];
-        let mut cswaps_changed = false;
-
-        // handle_block already called update_slot for this slot;
-        // this just retrieves the existing mutable reference.
-        let state = history.update_slot(slot)?;
-
-        for new_datum in self.extract_metadata_datums(&tx) {
+impl SundaeV4Indexer {
+    /// Scans the outputs one transaction body produces: pools, orders,
+    /// settings, wallet and reference UTxOs. Every output is keyed by
+    /// `view.hash()`, and datum hashes resolve from the metadata and witness
+    /// set of `view` itself. Spends are not handled here.
+    fn scan_outputs(
+        &self,
+        view: &MultiEraTx,
+        slot: u64,
+        state: &mut SundaeV4State,
+        module_cache: &mut PoolModuleConfigCache,
+        changes: &mut TxChanges,
+        out: &mut ProducedOutputs,
+    ) -> Result<()> {
+        let this_tx_hash = view.hash();
+        for new_datum in self.extract_metadata_datums(view) {
             let persisted = PersistedDatum {
                 hash: Hasher::<256>::hash(&new_datum.0).to_vec(),
                 datum: new_datum.0.clone(),
@@ -1377,7 +1315,7 @@ impl ChainIndex for SundaeV4Indexer {
             state.datums.add_metadata_datum(new_datum);
         }
 
-        let datums = state.datums.for_tx(&tx);
+        let datums = state.datums.for_tx(view);
 
         let constraint_hashes: crate::sundaev4::ConstraintHashes = self
             .protocol
@@ -1386,12 +1324,8 @@ impl ChainIndex for SundaeV4Indexer {
             .map(|e| crate::sundaev4::ConstraintHashes::from_scripts(&e.module_scripts))
             .unwrap_or_default();
 
-        // Lock the persisted-config cache for the duration of output scanning:
-        // pool outputs read from it, and Create writes a new entry.
-        let mut module_cache = self.module_configs.lock().await;
-
         // Scan outputs for vault/order/settings script hashes
-        for (ix, output) in tx.outputs().iter().enumerate() {
+        for (ix, output) in view.outputs().iter().enumerate() {
             let address = output.address()?;
             if payment_hash_equals(&address, &self.protocol.pool_script_hash) {
                 let this_input = TransactionInput::new(this_tx_hash, ix as u64);
@@ -1433,18 +1367,18 @@ impl ChainIndex for SundaeV4Indexer {
                     };
                     let cs_config_from_tx = slot_config(ModuleKind::ConstantSum, cs_module_hash)
                         .and_then(|(m, h, k)| {
-                            find_slot_config(&tx, &pd, m, k, &h, extract_cs_config_candidates)
+                            find_slot_config(view, &pd, m, k, &h, extract_cs_config_candidates)
                         });
                     let cp_config_from_tx =
                         slot_config(ModuleKind::ConstantProduct, cp_module_hash).and_then(
                             |(m, h, k)| {
-                                find_slot_config(&tx, &pd, m, k, &h, extract_cp_config_candidates)
+                                find_slot_config(view, &pd, m, k, &h, extract_cp_config_candidates)
                             },
                         );
                     let fs_config_from_tx = slot_config(ModuleKind::FeeSplit, fs_module_hash)
                         .and_then(|(m, h, k)| {
                             find_slot_config(
-                                &tx,
+                                view,
                                 &pd,
                                 m,
                                 k,
@@ -1460,12 +1394,12 @@ impl ChainIndex for SundaeV4Indexer {
                     let ss_candidates_from_tx: Vec<crate::sundaev4::types::StableSwapConfig> =
                         scripts
                             .zip(ss_module_hash)
-                            .map(|(m, h)| extract_ss_config_candidates_any(&tx, m, &h))
+                            .map(|(m, h)| extract_ss_config_candidates_any(view, m, &h))
                             .unwrap_or_default();
                     // Banded: the ladder a Create pins or an Operate entry re-sends.
                     let bcl_candidates_from_tx: Vec<crate::sundaev4::types::BandedCLConfig> =
                         bcl_module_hash
-                            .map(|h| extract_bcl_config_candidates(&tx, &h))
+                            .map(|h| extract_bcl_config_candidates(view, &h))
                             .unwrap_or_default();
                     let cs_module_hash_bytes = cs_module_hash.map(|h| h.as_ref().to_vec());
                     let cp_module_hash_bytes = cp_module_hash.map(|h| h.as_ref().to_vec());
@@ -1630,7 +1564,7 @@ impl ChainIndex for SundaeV4Indexer {
                         slot,
                         fee_split_config: fs_cfg,
                     };
-                    updated_pools.insert(pool_id, Arc::new(pool_record));
+                    out.updated_pools.insert(pool_id, Arc::new(pool_record));
                 }
             } else if self
                 .protocol
@@ -1665,7 +1599,7 @@ impl ChainIndex for SundaeV4Indexer {
                             constraint,
                             slot,
                         };
-                        new_orders.push(Arc::new(order));
+                        out.new_orders.push(Arc::new(order));
                     }
                     Err(reason) => {
                         warn!(slot, input = %this_input, "v4: invalid order datum: {reason}");
@@ -1678,7 +1612,7 @@ impl ChainIndex for SundaeV4Indexer {
                             address: tx_out.address.to_vec(),
                             datum: tx_out.hashed_datum(&datums),
                         });
-                        new_invalid_orders.push(InvalidOrder {
+                        out.new_invalid_orders.push(InvalidOrder {
                             input: this_input,
                             slot,
                             reason,
@@ -1698,7 +1632,7 @@ impl ChainIndex for SundaeV4Indexer {
                         address: tx_out.address.to_vec(),
                         datum: tx_out.hashed_datum(&datums),
                     });
-                    new_settings = Some(Arc::new(SundaeV4Settings {
+                    out.new_settings = Some(Arc::new(SundaeV4Settings {
                         input: this_input,
                         value: tx_out.value,
                         datum: sd,
@@ -1714,7 +1648,7 @@ impl ChainIndex for SundaeV4Indexer {
                         address: tx_out.address.to_vec(),
                         datum: tx_out.hashed_datum(&datums),
                     });
-                    new_fee_settings =
+                    out.new_fee_settings =
                         Some(Arc::new(crate::sundaev4::types::SundaeV4FeeSettings {
                             input: this_input,
                             token: self
@@ -1736,7 +1670,7 @@ impl ChainIndex for SundaeV4Indexer {
                         address: tx_out.address.to_vec(),
                         datum: tx_out.hashed_datum(&datums),
                     });
-                    new_order_configs.push((
+                    out.new_order_configs.push((
                         token_name.clone(),
                         Arc::new(SundaeV4OrderConfig {
                             input: this_input,
@@ -1772,7 +1706,7 @@ impl ChainIndex for SundaeV4Indexer {
                                 datum: tx_out.hashed_datum(&datums),
                             });
                             state.cardano_swaps.orders.insert(this_input, order);
-                            cswaps_changed = true;
+                            out.cswaps_changed = true;
                         }
                         None => {
                             debug!(slot, utxo = %this_input, "v4: cardano-swaps address output with an unparseable datum");
@@ -1851,6 +1785,114 @@ impl ChainIndex for SundaeV4Indexer {
                 }
             }
         }
+        Ok(())
+    }
+}
+
+/// What the output scan of one transaction body found, before it is applied
+/// to the state.
+#[derive(Default)]
+struct ProducedOutputs {
+    updated_pools: BTreeMap<Ident, Arc<SundaeV4Pool>>,
+    new_orders: Vec<Arc<SundaeV4Order>>,
+    new_invalid_orders: Vec<InvalidOrder>,
+    new_settings: Option<Arc<SundaeV4Settings>>,
+    new_fee_settings: Option<Arc<crate::sundaev4::types::SundaeV4FeeSettings>>,
+    /// (token_name, OrderConfig) for settings entries the body creates.
+    new_order_configs: Vec<(Vec<u8>, Arc<SundaeV4OrderConfig>)>,
+    /// The body created a Cardano-Swaps order.
+    cswaps_changed: bool,
+}
+
+#[async_trait]
+impl ChainIndex for SundaeV4Indexer {
+    fn name(&self) -> String {
+        "sundae-v4".to_string()
+    }
+
+    async fn handle_block(&mut self, info: &BlockInfo) -> Result<()> {
+        if info.slot < self.loaded_slot {
+            // Block already covered by load(). Update network tip and emit
+            // TipAdvanced so the scooper can detect sync progress, but skip
+            // the state mutation that would fail with "cannot update slot".
+            let mut history = self.state.lock().await;
+            let state = history.update_slot(self.loaded_slot)?;
+            if let Some(tip) = info.tip_slot {
+                state.network_tip_slot = Some(tip);
+            }
+            self.tip_event_counter += 1;
+            let at_tip = state.network_tip_slot.is_some_and(|net| self.loaded_slot + 10 >= net);
+            if at_tip || self.tip_event_counter.is_multiple_of(100) {
+                let _ = self.event_tx.send((
+                    info.slot,
+                    vec![IndexEvent::TipAdvanced {
+                        slot: info.slot,
+                        network_tip_slot: info.tip_slot,
+                    }],
+                ));
+            }
+            return Ok(());
+        }
+
+        let mut history = self.state.lock().await;
+        let state = history.update_slot(info.slot)?;
+        state.tip_slot = info.slot;
+        if let Some(tip) = info.tip_slot {
+            state.network_tip_slot = Some(tip);
+        }
+        // Throttle tip events: every 100 blocks while syncing, every block once synced.
+        self.tip_event_counter += 1;
+        let at_tip = state.network_tip_slot.is_some_and(|net| info.slot + 10 >= net);
+        if at_tip || self.tip_event_counter.is_multiple_of(100) {
+            let _ = self.event_tx.send((
+                info.slot,
+                vec![IndexEvent::TipAdvanced {
+                    slot: info.slot,
+                    network_tip_slot: info.tip_slot,
+                }],
+            ));
+        }
+        Ok(())
+    }
+
+    async fn handle_onchain_tx_bytes(&mut self, info: &BlockInfo, raw_tx: &[u8]) -> Result<()> {
+        if info.slot < self.loaded_slot {
+            return Ok(());
+        }
+        let slot = info.slot;
+        let tx = MultiEraTx::decode(raw_tx)?;
+        let this_tx_hash = tx.hash();
+        trace!("v4: Ingesting tx: {}", hex::encode(this_tx_hash));
+        let mut history = self.state.lock().await;
+
+        let mut changes = TxChanges::new(info.slot, info.number);
+        let mut events: Vec<IndexEvent> = vec![];
+
+        // handle_block already called update_slot for this slot;
+        // this just retrieves the existing mutable reference.
+        let state = history.update_slot(slot)?;
+
+        // Lock the persisted-config cache for the duration of output scanning:
+        // pool outputs read from it, and Create writes a new entry.
+        let mut module_cache = self.module_configs.lock().await;
+        let mut produced = ProducedOutputs::default();
+        self.scan_outputs(
+            &tx,
+            slot,
+            state,
+            &mut module_cache,
+            &mut changes,
+            &mut produced,
+        )?;
+        let ProducedOutputs {
+            mut updated_pools,
+            mut new_orders,
+            mut new_invalid_orders,
+            new_settings,
+            new_fee_settings,
+            mut new_order_configs,
+            mut cswaps_changed,
+        } = produced;
 
         let mut spent_inputs = tx
             .inputs()
