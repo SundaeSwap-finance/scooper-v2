@@ -61,6 +61,9 @@ pub enum IndexEvent {
     },
     V4OrderCreated {
         order: Arc<SundaeV4Order>,
+        /// Top-level containing transaction hash (differs from `order.input`
+        /// when created inside a Dijkstra sub-transaction).
+        tx_id: String,
     },
     V4OrderScooped {
         order: Arc<SundaeV4Order>,

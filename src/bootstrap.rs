@@ -6,7 +6,7 @@ use num_traits::Signed;
 use pallas_addresses::{ScriptHash, ShelleyAddress, ShelleyDelegationPart, ShelleyPaymentPart};
 use pallas_codec::utils::CborWrap;
 use pallas_primitives::conway;
-use pallas_primitives::{Bytes as PallasBytes, Hash, NonEmptyKeyValuePairs, PositiveCoin};
+use pallas_primitives::{Bytes as PallasBytes, Hash, PositiveCoin};
 use plutus_parser::{AsPlutus, PlutusData};
 use serde::Deserialize;
 use tokio::sync::Mutex;
@@ -96,11 +96,11 @@ fn value_to_conway(value: &Value) -> conway::Value {
         return conway::Value::Coin(lovelace);
     }
 
-    let multiasset_pairs: Vec<_> = policy_map
+    let multiasset_pairs: std::collections::BTreeMap<_, _> = policy_map
         .into_iter()
         .filter_map(|(policy, tokens)| {
             let policy_hash: Hash<28> = Hash::from(policy.as_slice());
-            let token_pairs: Vec<_> = tokens
+            let token_pairs: std::collections::BTreeMap<_, _> = tokens
                 .into_iter()
                 .filter_map(|(name, qty)| {
                     PositiveCoin::try_from(qty).ok().map(|pc| (PallasBytes::from(name), pc))
@@ -109,7 +109,7 @@ fn value_to_conway(value: &Value) -> conway::Value {
             if token_pairs.is_empty() {
                 None
             } else {
-                Some((policy_hash, NonEmptyKeyValuePairs::Def(token_pairs)))
+                Some((policy_hash, token_pairs))
             }
         })
         .collect();
@@ -117,7 +117,7 @@ fn value_to_conway(value: &Value) -> conway::Value {
     if multiasset_pairs.is_empty() {
         conway::Value::Coin(lovelace)
     } else {
-        conway::Value::Multiasset(lovelace, NonEmptyKeyValuePairs::Def(multiasset_pairs))
+        conway::Value::Multiasset(lovelace, multiasset_pairs)
     }
 }
 
@@ -131,15 +131,16 @@ fn encode_bootstrap_utxo(
     let datum_option = datum_cbor.map(|cbor| {
         let pd: conway::PlutusData =
             minicbor::decode(cbor).expect("invalid datum CBOR in bootstrap");
-        conway::PseudoDatumOption::Data(CborWrap(pd))
+        conway::DatumOption::Data(CborWrap(pd.into())).into()
     });
     let txo = conway::TransactionOutput::PostAlonzo(
-        pallas_primitives::babbage::PseudoPostAlonzoTransactionOutput {
+        pallas_primitives::babbage::GenPostAlonzoTransactionOutput {
             address: PallasBytes::from(address_bytes.to_vec()),
             value: pallas_value,
             datum_option,
             script_ref: None,
-        },
+        }
+        .into(),
     );
     minicbor::to_vec(&txo).expect("infallible encoding")
 }
@@ -2667,14 +2668,15 @@ async fn bootstrap_v4(
             let txo_bytes = match &output.script_ref {
                 Some(crate::cardano_types::ScriptRef::PlutusV3(script)) => {
                     let txo = conway::TransactionOutput::PostAlonzo(
-                        pallas_primitives::babbage::PseudoPostAlonzoTransactionOutput {
+                        pallas_primitives::babbage::GenPostAlonzoTransactionOutput {
                             address: PallasBytes::from(output.address.to_vec()),
                             value: value_to_conway(&output.value),
                             datum_option: None,
-                            script_ref: Some(CborWrap(conway::PseudoScript::PlutusV3Script(
+                            script_ref: Some(CborWrap(conway::ScriptRef::PlutusV3Script(
                                 script.clone(),
                             ))),
-                        },
+                        }
+                        .into(),
                     );
                     minicbor::to_vec(&txo).expect("infallible encoding")
                 }
@@ -3378,13 +3380,10 @@ mod migrated_pool_bootstrap_tests {
             })
             .collect();
         accounts.sort_by(|a, b| a.0.cmp(&b.0));
-        let withdrawals = (!accounts.is_empty()).then(|| {
-            NonEmptyKeyValuePairs::Def(
-                accounts.iter().map(|(a, _)| (PallasBytes::from(a.clone()), 0u64)).collect(),
-            )
-        });
+        let withdrawals = (!accounts.is_empty())
+            .then(|| accounts.iter().map(|(a, _)| (PallasBytes::from(a.clone()), 0u64)).collect());
         let redeemer = (!accounts.is_empty()).then(|| {
-            Redeemers::Map(NonEmptyKeyValuePairs::Def(
+            Redeemers::Map(
                 accounts
                     .iter()
                     .enumerate()
@@ -3401,9 +3400,10 @@ mod migrated_pool_bootstrap_tests {
                         )
                     })
                     .collect(),
-            ))
+            )
+            .into()
         });
-        let body: conway::TransactionBody = conway::PseudoTransactionBody {
+        let body = conway::TransactionBody {
             inputs: vec![pallas_primitives::TransactionInput {
                 transaction_id: Hash::new([seed; 32]),
                 index: 0,
@@ -3429,8 +3429,8 @@ mod migrated_pool_bootstrap_tests {
             treasury_value: None,
             donation: None,
         };
-        let tx = conway::PseudoTx {
-            transaction_body: body,
+        let tx = conway::Tx {
+            transaction_body: body.into(),
             transaction_witness_set: conway::WitnessSet {
                 vkeywitness: None,
                 native_script: None,
@@ -3440,9 +3440,10 @@ mod migrated_pool_bootstrap_tests {
                 redeemer,
                 plutus_v2_script: None,
                 plutus_v3_script: None,
-            },
+            }
+            .into(),
             success: true,
-            auxiliary_data: pallas_primitives::Nullable::<conway::AuxiliaryData>::Null,
+            auxiliary_data: pallas_primitives::Nullable::Null,
         };
         let cbor = minicbor::to_vec(&tx).unwrap();
         let hash = hex::encode(pallas_traverse::MultiEraTx::decode(&cbor).unwrap().hash());
