@@ -17,10 +17,20 @@ scooper-v2 --config config/mainnet-v4.json
 | [`config/mainnet-v4.json`](./config/mainnet-v4.json) | mainnet, v4 |
 | [`config/preprod-v4.json`](./config/preprod-v4.json) | preprod, v4 |
 | [`config/preview-v4.json`](./config/preview-v4.json) | preview, v4 |
+| [`config/musashi-v4.json`](./config/musashi-v4.json) | Musashi (Leios testnet), v4 |
 | `config/mainnet.json`, `config/preview.json` | v3 only |
 
 Each v4 config is an example to copy and change: the paths, the node address
 and the key in it are those of the SundaeSwap hosts.
+
+Musashi is not a network acropolis knows, so its config names the genesis
+files in `config/musashi/` (the node's own, for the chain that started
+2026-12-03). It submits to Musashi's Dolos minibf endpoint, follows a node at
+`localhost:3001`, and reads its key from `config/musashi/scooper.skey`, which
+is not committed: the key must be one of the settings' authorized scoopers.
+Start the scooper with the key before funding its wallet. It learns its
+wallet's UTxOs from the blocks it indexes, so outputs created while it ran
+without the key, or before its `starting-point`, are not seen.
 
 You can find prebuilt binaries in the releases of this project.
 
