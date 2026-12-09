@@ -1,5 +1,5 @@
 //! Network interactions: submit transactions via cardano-submit-api,
-//! Blockfrost, or ogmios.
+//! Blockfrost (or a Blockfrost-compatible endpoint), or ogmios.
 
 use anyhow::{Context, Result, bail};
 
@@ -21,16 +21,37 @@ fn submit_client() -> reqwest::Client {
 /// - host contains `blockfrost.io` → Blockfrost `POST /tx/submit` with
 ///   `project_id` header taken from the URL's `project_id` query parameter
 /// - URL contains `/api/submit/tx` → cardano-submit-api (raw CBOR POST)
+/// - path ends in `/tx/submit` → any other Blockfrost-compatible endpoint,
+///   such as Dolos's minibf (raw CBOR POST, no project id)
 /// - otherwise → Ogmios JSON-RPC (`submitTransaction`)
 ///
 /// Returns the transaction hash on success.
 pub async fn submit_tx(url: &str, cbor: &[u8]) -> Result<String> {
+    match backend(url) {
+        Backend::Blockfrost => submit_blockfrost(url, cbor).await,
+        Backend::RawCbor => submit_cardano_api(url, cbor).await,
+        Backend::Ogmios => submit_ogmios(url, cbor).await,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Backend {
+    Blockfrost,
+    RawCbor,
+    Ogmios,
+}
+
+fn backend(url: &str) -> Backend {
     if url.contains("blockfrost.io") {
-        submit_blockfrost(url, cbor).await
+        Backend::Blockfrost
     } else if url.contains("/api/submit/tx") {
-        submit_cardano_api(url, cbor).await
+        Backend::RawCbor
+    } else if url::Url::parse(url)
+        .is_ok_and(|u| u.path().trim_end_matches('/').ends_with("/tx/submit"))
+    {
+        Backend::RawCbor
     } else {
-        submit_ogmios(url, cbor).await
+        Backend::Ogmios
     }
 }
 
@@ -87,7 +108,8 @@ async fn submit_cardano_api(url: &str, cbor: &[u8]) -> Result<String> {
     let body = resp.text().await.unwrap_or_default();
 
     if status.is_success() {
-        // cardano-submit-api returns the tx hash as a JSON string
+        // cardano-submit-api returns the tx hash as a JSON string, minibf as
+        // the bare hex id
         let hash = body.trim().trim_matches('"').to_string();
         Ok(hash)
     } else {
@@ -189,4 +211,31 @@ pub fn encode_language_views_multi(v3_params: &[i64], v2_params: Option<&[i64]>)
         }
     }
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Backend, backend};
+
+    #[test]
+    fn picks_the_backend_from_the_url() {
+        assert_eq!(
+            backend("https://cardano-preview.blockfrost.io/api/v0/tx/submit?project_id=x"),
+            Backend::Blockfrost
+        );
+        assert_eq!(
+            backend("http://localhost:8090/api/submit/tx"),
+            Backend::RawCbor
+        );
+        assert_eq!(
+            backend("https://chain.musashi.sundae.fi/tx/submit"),
+            Backend::RawCbor
+        );
+        assert_eq!(
+            backend("http://localhost:3000/api/v0/tx/submit/"),
+            Backend::RawCbor
+        );
+        assert_eq!(backend("http://localhost:1337"), Backend::Ogmios);
+        assert_eq!(backend("http://localhost:1337/"), Backend::Ogmios);
+    }
 }
