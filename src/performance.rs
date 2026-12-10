@@ -141,6 +141,15 @@ pub enum SealedBy {
     Certificate,
 }
 
+/// What a Sundae transaction the feed follows is. An order is the default
+/// and is not sent; a scoop is sent, so the page draws it with the orders
+/// but leaves it out of the order table and the order figures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OrderKind {
+    Scoop,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(
     tag = "type",
@@ -158,6 +167,8 @@ pub enum PerfEvent {
         offered: Option<Leg>,
         #[serde(skip_serializing_if = "Option::is_none")]
         minimum: Option<Leg>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        kind: Option<OrderKind>,
         at: u64,
     },
     /// The order is in the extension that the block at `height` proposes.
@@ -200,13 +211,14 @@ pub enum PerfEvent {
 
 // ── What the readers report ────────────────────────────────────────────────
 
-/// An order as the feed shows it.
+/// An order as the feed shows it, or a scoop.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrderSummary {
-    /// `txHash#index`.
+    /// `txHash#index`; for a scoop, its transaction id.
     pub id: String,
     pub offered: Option<Leg>,
     pub minimum: Option<Leg>,
+    pub kind: Option<OrderKind>,
 }
 
 /// A transaction of a block, with the orders it creates.
@@ -289,12 +301,40 @@ pub fn summarize(order: &SundaeV4Order) -> OrderSummary {
         id: order.input.to_string(),
         offered,
         minimum,
+        kind: None,
     }
 }
 
-/// The orders a transaction creates, in every body it carries.
+/// A scoop, if `tx` is one: a transaction that pays to the pool script, in
+/// any body it carries. Only a scoop (or, rarely, a pool's creation) does.
+/// It needs no UTxO view, so it reads a block's transactions as it reads
+/// the mempool's.
+pub fn scoop_of(tx: &MultiEraTx, watch: &ProtocolWatch) -> Option<OrderSummary> {
+    let pays_pool = |body: &MultiEraTx| {
+        body.outputs().iter().any(|output| {
+            matches!(
+                output.address(),
+                Ok(pallas_addresses::Address::Shelley(shelley))
+                    if shelley.payment().as_hash() == &watch.pool_script_hash
+            )
+        })
+    };
+    let scoop = pays_pool(tx) || tx.sub_transactions().iter().any(pays_pool);
+    scoop.then(|| OrderSummary {
+        id: hex::encode(tx.hash()),
+        offered: None,
+        minimum: None,
+        kind: Some(OrderKind::Scoop),
+    })
+}
+
+/// The orders a transaction creates, in every body it carries, and the
+/// transaction itself if it is a scoop.
 pub fn orders_of(tx: &MultiEraTx, watch: &ProtocolWatch, slot: u64) -> Vec<OrderSummary> {
-    provisional_orders_from_tx(tx, watch, slot).iter().map(|(_, order)| summarize(order)).collect()
+    let mut orders: Vec<OrderSummary> =
+        provisional_orders_from_tx(tx, watch, slot).iter().map(|(_, order)| summarize(order)).collect();
+    orders.extend(scoop_of(tx, watch));
+    orders
 }
 
 fn decode_tx(raw: &[u8]) -> Result<MultiEraTx<'_>> {
@@ -415,6 +455,7 @@ impl State {
                 id: order.id.clone(),
                 offered: order.offered.clone(),
                 minimum: order.minimum.clone(),
+                kind: order.kind,
                 at,
             });
         }
@@ -988,6 +1029,16 @@ mod tests {
                 quantity: "10".into(),
             }),
             minimum: None,
+            kind: None,
+        }
+    }
+
+    fn scoop(id: &str) -> OrderSummary {
+        OrderSummary {
+            id: id.to_string(),
+            offered: None,
+            minimum: None,
+            kind: Some(OrderKind::Scoop),
         }
     }
 
@@ -1151,6 +1202,37 @@ mod tests {
         let (snapshot, _) = hub.subscribe();
         let parsed: Vec<serde_json::Value> = serde_json::from_str(&snapshot).unwrap();
         assert_eq!(parsed.last().unwrap()["count"], 11);
+    }
+
+    #[test]
+    fn a_scoop_is_followed_as_an_order_is_and_marked_as_a_scoop() {
+        let hub = PerfHub::new(90_112, 0);
+        let (_, mut rx) = hub.subscribe();
+        hub.mempool_tx(hash(7), b"scoop", &[scoop("77")]);
+        // Not counted with the other transactions.
+        hub.mempool_size(5);
+        hub.block(BlockObservation {
+            proposes: None,
+            ..block(
+                1,
+                vec![ObservedTx {
+                    id: hash(7),
+                    orders: vec![scoop("77")],
+                    bytes: 900,
+                    fee: 400_000,
+                }],
+                vec![],
+            )
+        });
+        let all = events(&mut rx);
+        assert_eq!(types(&all), ["orderSeen", "mempool", "block", "orderSealed"]);
+        assert_eq!(all[0]["kind"], "scoop");
+        assert_eq!(all[1]["count"], 4);
+        assert_eq!(all[3]["id"], "77");
+        // An order's event has no kind.
+        hub.mempool_tx(hash(8), b"order", &[order("88#0")]);
+        let all = events(&mut rx);
+        assert!(all[0].get("kind").is_none());
     }
 
     #[test]

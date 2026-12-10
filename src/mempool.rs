@@ -801,8 +801,9 @@ async fn watch_mempool(
                 Vec::new()
             };
             if let Some(perf) = perf {
-                let orders: Vec<_> =
+                let mut orders: Vec<_> =
                     created.iter().map(|(_, order)| crate::performance::summarize(order)).collect();
+                orders.extend(crate::performance::scoop_of(&tx, watch));
                 perf.mempool_tx(tx.hash(), raw, &orders);
             }
             if let Some(p) = provisional {
