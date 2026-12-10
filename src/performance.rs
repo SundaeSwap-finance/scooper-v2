@@ -169,6 +169,8 @@ pub enum PerfEvent {
         minimum: Option<Leg>,
         #[serde(skip_serializing_if = "Option::is_none")]
         kind: Option<OrderKind>,
+        /// Its share of its transaction's weight; see [`weight_of`].
+        weight: u16,
         at: u64,
     },
     /// The order is in the extension that the block at `height` proposes.
@@ -202,9 +204,12 @@ pub enum PerfEvent {
         body_bytes: u64,
         extension_bytes: u64,
     },
-    /// Transactions in the node's mempool that create no Sundae order.
+    /// Transactions in the node's mempool that create no Sundae order:
+    /// how many, and the spread of their weights ([`weight_of`]) as
+    /// [`WEIGHT_QUANTILES`] quantiles, ascending.
     Mempool {
         count: u64,
+        weights: Vec<u16>,
         at: u64,
     },
 }
@@ -219,6 +224,9 @@ pub struct OrderSummary {
     pub offered: Option<Leg>,
     pub minimum: Option<Leg>,
     pub kind: Option<OrderKind>,
+    /// This order's share of its transaction's weight ([`weight_of`]): a
+    /// transaction's weight, split evenly over the orders it creates.
+    pub weight: u16,
 }
 
 /// A transaction of a block, with the orders it creates.
@@ -302,6 +310,7 @@ pub fn summarize(order: &SundaeV4Order) -> OrderSummary {
         offered,
         minimum,
         kind: None,
+        weight: 0,
     }
 }
 
@@ -325,15 +334,66 @@ pub fn scoop_of(tx: &MultiEraTx, watch: &ProtocolWatch) -> Option<OrderSummary> 
         offered: None,
         minimum: None,
         kind: Some(OrderKind::Scoop),
+        weight: 0,
     })
+}
+
+/// A transaction's limits on musashi (protocol parameters).
+const MAX_TX_BYTES: f64 = 16_384.0;
+const MAX_TX_MEM: f64 = 16_500_000.0;
+const MAX_TX_STEPS: f64 = 10_000_000_000.0;
+/// How many quantiles of the mempool's weights a `mempool` event carries.
+pub const WEIGHT_QUANTILES: usize = 16;
+
+/// How much of a transaction's limits `tx` takes, in thousandths: the
+/// largest of its share of the size, memory and CPU-step limits. `bytes` is
+/// its encoded size. The page draws a heavier transaction as a larger dot.
+pub fn weight_of(tx: &MultiEraTx, bytes: usize) -> u16 {
+    let (mut mem, mut steps) = (0u64, 0u64);
+    let subs = tx.sub_transactions();
+    for body in std::iter::once(tx).chain(subs.iter()) {
+        for redeemer in body.redeemers() {
+            let units = redeemer.ex_units();
+            mem += units.mem;
+            steps += units.steps;
+        }
+    }
+    let share =
+        (bytes as f64 / MAX_TX_BYTES).max(mem as f64 / MAX_TX_MEM).max(steps as f64 / MAX_TX_STEPS);
+    (share.clamp(0.0, 1.0) * 1000.0).round() as u16
+}
+
+/// Split a transaction's weight evenly over the orders it creates.
+pub fn spread_weight(orders: &mut [OrderSummary], weight: u16) {
+    let n = orders.len().max(1) as u16;
+    for order in orders {
+        order.weight = (weight / n).max(1);
+    }
+}
+
+/// `count` quantiles of `weights`, ascending; empty when there are none.
+fn quantiles(mut weights: Vec<u16>, count: usize) -> Vec<u16> {
+    if weights.is_empty() {
+        return Vec::new();
+    }
+    weights.sort_unstable();
+    (0..count).map(|i| weights[((2 * i + 1) * weights.len()) / (2 * count)]).collect()
 }
 
 /// The orders a transaction creates, in every body it carries, and the
 /// transaction itself if it is a scoop.
-pub fn orders_of(tx: &MultiEraTx, watch: &ProtocolWatch, slot: u64) -> Vec<OrderSummary> {
-    let mut orders: Vec<OrderSummary> =
-        provisional_orders_from_tx(tx, watch, slot).iter().map(|(_, order)| summarize(order)).collect();
+pub fn orders_of(
+    tx: &MultiEraTx,
+    watch: &ProtocolWatch,
+    slot: u64,
+    bytes: usize,
+) -> Vec<OrderSummary> {
+    let mut orders: Vec<OrderSummary> = provisional_orders_from_tx(tx, watch, slot)
+        .iter()
+        .map(|(_, order)| summarize(order))
+        .collect();
     orders.extend(scoop_of(tx, watch));
+    spread_weight(&mut orders, weight_of(tx, bytes));
     orders
 }
 
@@ -355,11 +415,14 @@ pub fn observe_block(
     let body = block
         .txs()
         .iter()
-        .map(|tx| ObservedTx {
-            id: tx.hash(),
-            orders: orders_of(tx, watch, slot),
-            bytes: tx.encode().len() as u64,
-            fee: tx.fee().unwrap_or(0),
+        .map(|tx| {
+            let bytes = tx.encode().len();
+            ObservedTx {
+                id: tx.hash(),
+                orders: orders_of(tx, watch, slot, bytes),
+                bytes: bytes as u64,
+                fee: tx.fee().unwrap_or(0),
+            }
         })
         .collect();
     let mut endorsed = Vec::with_capacity(raw.endorsed_txs.len());
@@ -367,7 +430,7 @@ pub fn observe_block(
         let tx = decode_tx(bytes)?;
         endorsed.push(ObservedTx {
             id: tx.hash(),
-            orders: orders_of(&tx, watch, slot),
+            orders: orders_of(&tx, watch, slot, bytes.len()),
             bytes: bytes.len() as u64,
             fee: tx.fee().unwrap_or(0),
         });
@@ -420,10 +483,11 @@ struct State {
     /// Fetched extensions whose proposing block the observer has not
     /// reported yet: hash, transaction keys.
     early: VecDeque<(Hash<32>, Vec<Hash<32>>)>,
-    /// Non-Sundae transactions in the mempool, as last sent, and when.
-    mempool: Option<(u64, u64)>,
-    /// The newest count, if not sent yet.
-    mempool_unsent: Option<u64>,
+    /// Non-Sundae transactions in the mempool, as last sent: how many, when,
+    /// and the quantiles of their weights.
+    mempool: Option<(u64, u64, Vec<u16>)>,
+    /// The newest count and quantiles, if not sent yet.
+    mempool_unsent: Option<(u64, Vec<u16>)>,
 }
 
 impl State {
@@ -456,6 +520,7 @@ impl State {
                 offered: order.offered.clone(),
                 minimum: order.minimum.clone(),
                 kind: order.kind,
+                weight: order.weight,
                 at,
             });
         }
@@ -526,24 +591,35 @@ impl PerfHub {
         }
     }
 
-    /// The mempool now holds `total` transactions. Those not known to
-    /// create Sundae orders are sent as a count, at most every
+    /// The mempool now holds `txs`: each transaction with its weight
+    /// ([`weight_of`]). Those not known to create Sundae orders are sent as
+    /// a count and the quantiles of their weights, at most every
     /// [`MEMPOOL_EVERY_MS`]; a count held back goes out with the next block.
-    pub fn mempool_size(&self, total: usize) {
+    pub fn mempool_size(&self, txs: &[(Hash<32>, u16)]) {
         let now = now_ms();
         let mut state = self.state.lock().unwrap();
-        let count = (total as u64).saturating_sub(state.pending.len() as u64);
-        if state.mempool.is_some_and(|(sent, _)| sent == count) {
+        let others: Vec<u16> =
+            txs.iter().filter(|(id, _)| !state.pending.contains_key(id)).map(|(_, w)| *w).collect();
+        let count = others.len() as u64;
+        if state.mempool.as_ref().is_some_and(|(sent, _, _)| *sent == count) {
             state.mempool_unsent = None;
             return;
         }
-        if state.mempool.is_some_and(|(_, at)| now < at + MEMPOOL_EVERY_MS) {
-            state.mempool_unsent = Some(count);
+        let weights = quantiles(others, WEIGHT_QUANTILES);
+        if state.mempool.as_ref().is_some_and(|(_, at, _)| now < at + MEMPOOL_EVERY_MS) {
+            state.mempool_unsent = Some((count, weights));
             return;
         }
-        state.mempool = Some((count, now));
+        state.mempool = Some((count, now, weights.clone()));
         state.mempool_unsent = None;
-        self.publish(&mut state, vec![PerfEvent::Mempool { count, at: now }]);
+        self.publish(
+            &mut state,
+            vec![PerfEvent::Mempool {
+                count,
+                weights,
+                at: now,
+            }],
+        );
     }
 
     /// Send a batch, and keep its order events. Runs under the state lock,
@@ -713,10 +789,14 @@ impl PerfHub {
             }
         }
 
-        if let Some(count) = state.mempool_unsent.take() {
+        if let Some((count, weights)) = state.mempool_unsent.take() {
             let now = now_ms();
-            state.mempool = Some((count, now));
-            out.push(PerfEvent::Mempool { count, at: now });
+            state.mempool = Some((count, now, weights.clone()));
+            out.push(PerfEvent::Mempool {
+                count,
+                weights,
+                at: now,
+            });
         }
 
         self.publish(&mut state, out);
@@ -808,8 +888,8 @@ impl PerfHub {
             .expect("events serialize")
         }));
         parts.extend(state.history.iter().map(|json| json.to_string()));
-        if let Some((count, at)) = state.mempool {
-            parts.push(json(&PerfEvent::Mempool { count, at }));
+        if let Some((count, at, weights)) = state.mempool.clone() {
+            parts.push(json(&PerfEvent::Mempool { count, weights, at }));
         }
         let receiver = self.batches.subscribe();
         (format!("[{}]", parts.join(",")), receiver)
@@ -1030,6 +1110,7 @@ mod tests {
             }),
             minimum: None,
             kind: None,
+            weight: 20,
         }
     }
 
@@ -1039,7 +1120,13 @@ mod tests {
             offered: None,
             minimum: None,
             kind: Some(OrderKind::Scoop),
+            weight: 900,
         }
+    }
+
+    /// A mempool of `n` transactions, ids 1..=n, each of weight 10·id.
+    fn mempool(n: u8) -> Vec<(Hash<32>, u16)> {
+        (1..=n).map(|i| (hash(i), 10 * i as u16)).collect()
     }
 
     fn tx(n: u8, orders: &[&str]) -> ObservedTx {
@@ -1188,9 +1275,9 @@ mod tests {
         let hub = PerfHub::new(90_112, 0);
         let (_, mut rx) = hub.subscribe();
         hub.mempool_tx(hash(1), b"order", &[order("ee#0")]);
-        hub.mempool_size(10);
+        hub.mempool_size(&mempool(10));
         // Within the interval: held back, then sent with the next block.
-        hub.mempool_size(12);
+        hub.mempool_size(&mempool(12));
         hub.block(BlockObservation {
             proposes: None,
             ..block(1, vec![], vec![])
@@ -1199,6 +1286,13 @@ mod tests {
         assert_eq!(types(&all), ["orderSeen", "mempool", "block", "mempool"]);
         assert_eq!(all[1]["count"], 9);
         assert_eq!(all[3]["count"], 11);
+        // Weights 20..=120 (the order's transaction, weight 10, left out),
+        // as 16 quantiles.
+        let weights: Vec<u64> =
+            all[3]["weights"].as_array().unwrap().iter().map(|w| w.as_u64().unwrap()).collect();
+        assert_eq!(weights.len(), WEIGHT_QUANTILES);
+        assert_eq!((weights[0], weights[15]), (20, 120));
+        assert!(weights.windows(2).all(|w| w[0] <= w[1]));
         let (snapshot, _) = hub.subscribe();
         let parsed: Vec<serde_json::Value> = serde_json::from_str(&snapshot).unwrap();
         assert_eq!(parsed.last().unwrap()["count"], 11);
@@ -1210,7 +1304,7 @@ mod tests {
         let (_, mut rx) = hub.subscribe();
         hub.mempool_tx(hash(7), b"scoop", &[scoop("77")]);
         // Not counted with the other transactions.
-        hub.mempool_size(5);
+        hub.mempool_size(&[mempool(5), vec![(hash(7), 900)]].concat());
         hub.block(BlockObservation {
             proposes: None,
             ..block(
@@ -1225,9 +1319,14 @@ mod tests {
             )
         });
         let all = events(&mut rx);
-        assert_eq!(types(&all), ["orderSeen", "mempool", "block", "orderSealed"]);
+        assert_eq!(
+            types(&all),
+            ["orderSeen", "mempool", "block", "orderSealed"]
+        );
         assert_eq!(all[0]["kind"], "scoop");
-        assert_eq!(all[1]["count"], 4);
+        // The scoop's own transaction is not among the others.
+        assert_eq!(all[1]["count"], 5);
+        assert_eq!(all[0]["weight"], 900);
         assert_eq!(all[3]["id"], "77");
         // An order's event has no kind.
         hub.mempool_tx(hash(8), b"order", &[order("88#0")]);

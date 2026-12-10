@@ -752,6 +752,8 @@ async fn watch_mempool(
         };
 
         let mut current: BTreeSet<Vec<u8>> = BTreeSet::new();
+        // Each transaction with its weight, for the performance feed.
+        let mut weights: Vec<(pallas_crypto::hash::Hash<32>, u16)> = Vec::new();
         while let Some((era, body)) = monitor.query_next_tx().await? {
             let raw: &[u8] = body.0.as_ref();
             let tx = match decode_mempool_tx(era, raw) {
@@ -763,6 +765,9 @@ async fn watch_mempool(
             };
             let hash = tx.hash().to_vec();
             current.insert(hash.clone());
+            if perf.is_some() {
+                weights.push((tx.hash(), crate::performance::weight_of(&tx, raw.len())));
+            }
             if in_mempool.contains(&hash) {
                 // Re-appeared after a brief absence: resume dispatchability.
                 if let Some(p) = provisional {
@@ -804,6 +809,10 @@ async fn watch_mempool(
                 let mut orders: Vec<_> =
                     created.iter().map(|(_, order)| crate::performance::summarize(order)).collect();
                 orders.extend(crate::performance::scoop_of(&tx, watch));
+                crate::performance::spread_weight(
+                    &mut orders,
+                    crate::performance::weight_of(&tx, raw.len()),
+                );
                 perf.mempool_tx(tx.hash(), raw, &orders);
             }
             if let Some(p) = provisional {
@@ -876,7 +885,7 @@ async fn watch_mempool(
         }
 
         if let Some(perf) = perf {
-            perf.mempool_size(current.len());
+            perf.mempool_size(&weights);
         }
 
         // Anything we knew that the fresh snapshot no longer contains was
