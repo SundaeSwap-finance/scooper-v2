@@ -40,6 +40,7 @@ use anyhow::{Result, anyhow};
 use caryatid_sdk::{Context, Module, async_trait};
 use hyper::body::Bytes;
 use pallas_crypto::hash::{Hash, Hasher};
+use pallas_primitives::dijkstra::{BlockTransaction, MempoolTransaction};
 use pallas_traverse::{Era, MultiEraBlock, MultiEraTx};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
@@ -258,7 +259,19 @@ pub struct BlockObservation {
 /// The key an extension's body gives a transaction: the blake2b-256 of the
 /// transaction's whole encoding (`block_transaction`), not its id.
 pub fn extension_key(raw_tx: &[u8]) -> Hash<32> {
-    Hasher::<256>::hash(raw_tx)
+    // An extension's keys hash a transaction's block form,
+    // `[body, witnesses, auxiliary_data, true]`. The mempool holds the
+    // mempool form: `[body, witnesses, auxiliary_data]`, or Conway's
+    // `[body, witnesses, true, auxiliary_data]`, which wallets submit. Each
+    // part keeps its own bytes; only the frame changes. Bytes that are not a
+    // mempool transaction (already the block form, say) are hashed as is.
+    match pallas_codec::minicbor::decode::<MempoolTransaction>(raw_tx) {
+        Ok(tx) => match pallas_codec::minicbor::to_vec(BlockTransaction::from(tx)) {
+            Ok(block) => Hasher::<256>::hash(&block),
+            Err(_) => Hasher::<256>::hash(raw_tx),
+        },
+        Err(_) => Hasher::<256>::hash(raw_tx),
+    }
 }
 
 fn asset_id(asset: &AssetClass) -> String {
@@ -1122,6 +1135,30 @@ mod tests {
             kind: Some(OrderKind::Scoop),
             weight: 900,
         }
+    }
+
+    /// A musashi transaction (dcb91dd9…) in the block form an extension's
+    /// key hashes: `[body, witnesses, null, true]`, as dolos serves it.
+    const BLOCK_FORM: &str = "84a300d9010281825820a3c2216679b25de0faebf85ba11bab8cdade511dd08a32973927d6e104861864010182825839008bd0f0aaaf6adb1eee5ab2a6eafa3def226a6463d9a264f40edd5b97a82c54a071d3b583ef5b14bc4601a50f0626aded2a96d96b9e2453e91b000000012a05f20082583900c279a3fb3b4e62bbc78e288783b58045d4ae82a18867d8352d02775a121fd22e0b57ac206fefc763f8bfa0771919f5218b40691eea4514d0821b0000000125f15e90a1581cab11a591876ff106379597e9faf3c2f07d2d92194378ee2fa6403fffa14443484f431b00000001cb05e6bb021a00029a41a100d9010281825820ada7452fdc47bae69310c44022a0624b2b835c42a92d9eb0353adb5b363ad2d85840cd3948c2918e294a94760e4bd501aa34f2b897c22c43e2d9b81cb9a2e72a4ba76a9f3f86faa7134a8025752aea2726586f0c16e1bfb1ced0bd9b98037855e007f6f5";
+
+    #[test]
+    fn a_mempool_transaction_is_keyed_by_its_block_form() {
+        let block = hex::decode(BLOCK_FORM).unwrap();
+        let want = Hasher::<256>::hash(&block);
+        let n = block.len();
+        assert_eq!(&block[n - 2..], [0xf6, 0xf5], "ends null, true");
+        // Conway's form, as a wallet submits it: the flag before the
+        // auxiliary data.
+        let mut conway = block.clone();
+        conway[n - 2] = 0xf5;
+        conway[n - 1] = 0xf6;
+        assert_eq!(extension_key(&conway), want);
+        // The three element mempool form.
+        let mut three = block[..n - 1].to_vec();
+        three[0] = 0x83;
+        assert_eq!(extension_key(&three), want);
+        // The block form itself is hashed as is.
+        assert_eq!(extension_key(&block), want);
     }
 
     /// A mempool of `n` transactions, ids 1..=n, each of weight 10·id.
