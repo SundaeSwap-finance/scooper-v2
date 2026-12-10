@@ -220,6 +220,13 @@ A blacklisted pool is left out of every batch: swaps (including as a hop inside 
 
 The scooper refuses to start if an entry isn't 28-byte hex or a pool is listed twice. Hex case doesn't matter. A misspelled `blacklisted-pools` key is ignored like any other unknown key, so check that the blacklist is live: at startup, each blacklisted pool logs `pool is blacklisted`. A blacklisted pool that isn't indexed logs a warning instead, usually because the ident is mistyped.
 
+The blacklist is also the fix when one pool makes orders fail. Use it when `ScooperEvalErrors` or `ScooperOrdersQuarantined` fires and the failed orders use one pool in common:
+
+1. Find the orders in the journal: `temporarily quarantining order` (eval failure) or `permanently quarantining order` (build failure or over the limits).
+2. Find the pool that their routes have in common. The failed script context is in `/tmp/script-ctx-*`.
+3. Add the pool to `blacklisted-pools` and restart. The quarantine is held in memory, so the restart also clears it, and the scooper plans those orders again without the pool.
+4. Fix the scooper, then remove the pool from the list.
+
 ### Rate guards
 
 A stableswap pool that holds a yield-bearing asset prices it by the `rates` in its config, and a keeper (sundae-v4's `test/devnet/ops/rate-keeper.mjs`) updates them from the asset's backing vault. Between updates the on-chain rate goes stale. Once the gap passes the swap fee a stale rate is free money for whoever trades first, and nothing on chain stops a scoop against it. `protocol.v4.execution.rate-guards` makes the scooper derive the true rate from the vault itself and withhold the pool while the rate is stale:

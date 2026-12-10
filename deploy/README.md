@@ -19,7 +19,8 @@ rule_files:
 
 Thresholds are calibrated for preview — production environments need
 tuning. The alerts cover sync lag, crash loops, stuck-pending-orders,
-submit/build error rates, and low-wallet-balance.
+submit/build/eval error rates, new permanent quarantines, and
+low-wallet-balance.
 
 ## `grafana-dashboard.json`
 

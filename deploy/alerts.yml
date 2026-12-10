@@ -67,6 +67,33 @@ groups:
           summary: "{{ $value }} build_error failures in the last 10 min"
           description: "We couldn't assemble the final tx. This is almost certainly a code bug."
 
+      # Local UPLC eval failed: we built a tx that our own scripts reject.
+      # When one order fails alone, the scooper puts it in temporary
+      # quarantine (about 2 min) and retries it, so the order does not show
+      # in `scooper_quarantined_permanent`. A usual cause is a pool whose
+      # state or config the planner computes wrongly, for example a
+      # concentrated-liquidity ladder that someone outside Sundae created.
+      - alert: ScooperEvalErrors
+        expr: increase(scooper_batches_failed_total{reason="eval_error"}[10m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} eval_error failures in the last 10 min"
+          description: "We built a tx our own scripts reject. The journal line 'temporarily quarantining order' names the order, and /tmp/script-ctx-* holds the failed script context. If the order's route has one pool in common with the other failures, blacklist that pool (README, Pool blacklist) and restart."
+
+      # New permanent quarantines: an order failed to build, or did not fit
+      # the tx limits even alone. A restart clears the quarantine, so the
+      # gauge falls to 0 and this alert does not fire on a restart.
+      - alert: ScooperOrdersQuarantined
+        expr: delta(scooper_quarantined_permanent[10m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} more orders permanently quarantined in the last 10 min"
+          description: "The journal line 'permanently quarantining order' names each order and the reason. If the orders use one pool, blacklist that pool (README, Pool blacklist) and restart, which also clears the quarantine."
+
       # Wallet getting low. Below 100 ADA you're a couple of scoops away
       # from not having UTxOs to spend. Top up well before this fires.
       - alert: ScooperWalletLow
