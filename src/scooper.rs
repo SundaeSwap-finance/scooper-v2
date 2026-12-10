@@ -76,6 +76,10 @@ pub struct Scooper {
     last_paused_warn: Option<std::time::Instant>,
     /// Orders quarantined due to structural failure or suspected spent inputs.
     quarantine: BTreeMap<TransactionInput, Quarantine>,
+    /// The most pools an order's route may touch, learned when its route was
+    /// over the per-tx execution limits in a scoop of its own. The router
+    /// takes the lower of this and what the order's fee budget buys.
+    route_pool_caps: BTreeMap<TransactionInput, usize>,
     /// Loaded + verified Butane runtime (None = integration disabled).
     v4_butane: Option<crate::sundaev4::butane::ButaneRuntime>,
     /// Loaded Cardano-Swaps runtime (None = integration disabled).
@@ -253,6 +257,7 @@ impl Scooper {
             backoff_until_after_slot: None,
             last_paused_warn: None,
             quarantine: BTreeMap::new(),
+            route_pool_caps: BTreeMap::new(),
             v4_provisional,
             v4_node_submit,
             last_node_reject: None,
@@ -717,10 +722,12 @@ impl Scooper {
                 } => {
                     trace!(slot, order = %order.input, pools = ?pool_ids, "v4 order scooped");
                     self.quarantine.remove(&order.input);
+                    self.route_pool_caps.remove(&order.input);
                 }
                 IndexEvent::V4OrderCancelled { order, .. } => {
                     trace!(slot, order = %order.input, "v4 order cancelled");
                     self.quarantine.remove(&order.input);
+                    self.route_pool_caps.remove(&order.input);
                 }
                 IndexEvent::V4SettingsUpdated { .. } => {
                     trace!(slot, "v4 settings updated");
@@ -1629,8 +1636,13 @@ impl Scooper {
                             exec.cost_per_pool_lovelace,
                             exec.cost_per_step_lovelace,
                         );
+                        // The pool cap counts every pool, the legs too.
+                        let max_pools = self
+                            .route_pool_caps
+                            .get(&order.input)
+                            .map_or(all.max_pools, |&cap| all.max_pools.min(cap));
                         router::RoutingLimits {
-                            max_pools: all.max_pools.saturating_sub(legs),
+                            max_pools: max_pools.saturating_sub(legs),
                             max_steps: all.max_steps.saturating_sub(legs),
                         }
                     };
@@ -1813,12 +1825,18 @@ impl Scooper {
                     // of the budget buys the extras (RoutingLimits::from_budget).
                     let base_fee_lov =
                         v4_state.fee_settings.as_ref().map(|f| f.base_fee).unwrap_or(0);
-                    let limits = router::RoutingLimits::from_budget(
+                    let mut limits = router::RoutingLimits::from_budget(
                         order_budget_lov,
                         base_fee_lov,
                         exec.cost_per_pool_lovelace,
                         exec.cost_per_step_lovelace,
                     );
+                    // A route this order took before was over the per-tx
+                    // execution limits on its own: route it through fewer
+                    // pools.
+                    if let Some(&cap) = self.route_pool_caps.get(&order.input) {
+                        limits.max_pools = limits.max_pools.min(cap);
+                    }
                     // Orders carrying the route constraint module are held
                     // to what the deployed module can validate: a linear
                     // full-flow chain. Plain swap-constraint orders may
@@ -2213,6 +2231,8 @@ impl Scooper {
                 //   - eval failure   → scooper bug; bail (don't quarantine)
                 //   - over budget    → quarantine (one order can't fit; too fat)
                 let diag_plan = diag.clone().into_plan();
+                // Set when the lone order built and evaluated, but over a limit.
+                let mut over_cost: Option<ScoopTxCost> = None;
                 let (quarantine_reason, eval_bug_reason): (Option<String>, Option<String>) =
                     match crate::sundaev4::tx_builder::build_multi_pool_scoop_tx(
                         &diag_plan,
@@ -2286,19 +2306,16 @@ impl Scooper {
                                     (None, Some(format!("eval: {e}")))
                                 }
                                 Ok(r) => {
-                                    let total_mem: u64 =
-                                        r.budgets.iter().map(|(_, eu)| eu.mem).sum();
-                                    let total_steps: u64 =
-                                        r.budgets.iter().map(|(_, eu)| eu.steps).sum();
-                                    let (pad_num, pad_den) = exec.budget_padding;
+                                    let cost = ScoopTxCost::new(build.cbor.len(), &r, &exec);
+                                    over_cost = Some(cost);
                                     (
                                         Some(format!(
                                             "over limits: mem={}/{}, steps={}/{}, size={}/{}",
-                                            total_mem * pad_num / pad_den,
+                                            cost.mem,
                                             exec.max_tx_ex_mem,
-                                            total_steps * pad_num / pad_den,
+                                            cost.steps,
                                             exec.max_tx_ex_steps,
-                                            build.cbor.len(),
+                                            cost.bytes,
                                             exec.max_tx_size,
                                         )),
                                         None,
@@ -2343,6 +2360,28 @@ impl Scooper {
                 }
 
                 let reason = quarantine_reason.expect("either eval_bug or quarantine reason set");
+                // One order over a limit on its own, through more than one
+                // pool: the route is too wide, not the order. As the batch
+                // search finds how many orders fit, find how many pools fit:
+                // cap the order's route and dispatch it again next cycle.
+                let lone_order = diag.order_inputs();
+                let pools = diag.pools.len();
+                if let (Some(cost), [input]) = (over_cost, lone_order.as_slice())
+                    && pools > 1
+                {
+                    let cap = cost.pools_within(
+                        pools,
+                        exec.max_tx_ex_mem,
+                        exec.max_tx_ex_steps,
+                        exec.max_tx_size,
+                    );
+                    warn!(
+                        order = %input, %reason, pools, max_pools = cap,
+                        "route over the per-tx limits on its own; routing it through fewer pools",
+                    );
+                    self.route_pool_caps.insert((*input).clone(), cap);
+                    return false;
+                }
                 // Quarantine the offending order(s): they're truly structurally
                 // unsound (build error) or too big to ever fit alone (over budget).
                 let bad_inputs = diag.order_inputs();

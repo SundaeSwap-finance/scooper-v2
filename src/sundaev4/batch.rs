@@ -1713,6 +1713,29 @@ impl ScoopTxCost {
         }
     }
 
+    /// The most pools to give a route that touched `pools` pools and came to
+    /// this cost in a scoop of its own, when that scoop was over a limit.
+    ///
+    /// Each pool adds its own spend and its share of the batch scripts, so a
+    /// lone order's cost grows with its pool count. The count is scaled by
+    /// the tightest of the three limits, and is always at least one pool
+    /// fewer, so a retry never repeats the route that failed. One pool is
+    /// the floor: a direct swap that is over a limit cannot be made smaller.
+    pub fn pools_within(
+        &self,
+        pools: usize,
+        max_mem: u64,
+        max_steps: u64,
+        max_bytes: usize,
+    ) -> usize {
+        let share = |limit: f64, used: f64| if used > 0.0 { limit / used } else { 1.0 };
+        let tightest = share(max_mem as f64, self.mem as f64)
+            .min(share(max_steps as f64, self.steps as f64))
+            .min(share(max_bytes as f64, self.bytes as f64));
+        let scaled = (pools as f64 * tightest).floor() as usize;
+        scaled.min(pools.saturating_sub(1)).max(1)
+    }
+
     /// `Fits` within the per-tx limits of `exec`, `Overbudget` otherwise.
     pub fn fitness(&self, exec: &ScooperExecution) -> Fitness {
         let fits = self.mem <= exec.max_tx_ex_mem
@@ -1805,6 +1828,41 @@ pub fn largest_fitting_checkpoint(
 mod tests {
     use super::*;
     use crate::cardano_types::{TransactionInput, Value};
+
+    #[test]
+    fn a_route_over_a_limit_gets_fewer_pools() {
+        // musashi, 2026-12-10: a 10 ADA swap split over 9 pools came to
+        // 16,864,313 mem against 16,500,000.
+        let cost = ScoopTxCost {
+            bytes: 12_427,
+            mem: 16_864_313,
+            steps: 6_610_734_621,
+        };
+        assert_eq!(cost.pools_within(9, 16_500_000, 10_000_000_000, 16_384), 8);
+    }
+
+    #[test]
+    fn a_route_far_over_a_limit_gets_far_fewer_pools() {
+        let cost = ScoopTxCost {
+            bytes: 10_000,
+            mem: 33_000_000,
+            steps: 1,
+        };
+        assert_eq!(cost.pools_within(8, 16_500_000, 10_000_000_000, 16_384), 4);
+    }
+
+    #[test]
+    fn a_retry_always_takes_a_pool_off_and_keeps_one() {
+        // Within every limit by the numbers (the padding pushed it over):
+        // still one fewer.
+        let cost = ScoopTxCost {
+            bytes: 1,
+            mem: 1,
+            steps: 1,
+        };
+        assert_eq!(cost.pools_within(3, 16_500_000, 10_000_000_000, 16_384), 2);
+        assert_eq!(cost.pools_within(1, 16_500_000, 10_000_000_000, 16_384), 1);
+    }
     use crate::multisig::Multisig;
 
     fn ada() -> AssetClass {
