@@ -672,9 +672,13 @@ async fn watch_mempool(
         // exists in the mempool (e.g. a cancellation racing us) still
         // classifies as an order spend.
         let mut new_events: Vec<IndexEvent> = Vec::new();
-        let (known_order_inputs, known_pool_inputs, tip_slot) = {
+        let (known_order_inputs, known_pool_inputs, tip_slot, synced) = {
             let state = v4_state.lock().await;
             let latest = state.latest();
+            // The scooper's own test for building scoops.
+            let synced = latest.network_tip_slot.is_some_and(|net| {
+                latest.tip_slot + crate::scooper::SYNC_TOLERANCE_SLOTS >= net
+            });
             let mut orders: BTreeSet<(Vec<u8>, u64)> = latest
                 .orders
                 .iter()
@@ -701,8 +705,23 @@ async fn watch_mempool(
                 orders,
                 pools,
                 latest.network_tip_slot.unwrap_or(latest.tip_slot),
+                synced,
             )
         };
+
+        // A transaction is classified once, when first seen, against the
+        // UTxO view of that moment. Behind the tip that view is stale: a
+        // pending scoop would read as spending no pool, and the scoops
+        // chained after it too, so the scooper would build on pool UTxOs
+        // the mempool has already spent (the node rejects those with
+        // AllInputsAreSpent). So, until the indexer is at the tip, drain
+        // the snapshot and remember none of it: once synced, every
+        // transaction in the mempool is new, and is classified then.
+        if !synced {
+            while monitor.query_next_tx().await?.is_some() {}
+            in_mempool.clear();
+            continue;
+        }
 
         let mut current: BTreeSet<Vec<u8>> = BTreeSet::new();
         while let Some((era, body)) = monitor.query_next_tx().await? {
