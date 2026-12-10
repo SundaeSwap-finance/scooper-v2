@@ -250,6 +250,7 @@ pub async fn admin_server(
     paused: Arc<AtomicBool>,
     metrics: Arc<Metrics>,
     intents: Option<crate::sundaev4::intents::IntentServiceHandle>,
+    perf: Option<Arc<crate::performance::PerfHub>>,
     shutdown: CancellationToken,
 ) {
     let base = AdminServer {
@@ -269,6 +270,7 @@ pub async fn admin_server(
         paused,
         metrics,
         intents,
+        perf,
         remote_addr: None,
     };
 
@@ -456,7 +458,12 @@ fn public_path_allowed(path: &str) -> bool {
     // Exact reads.
     if matches!(
         path,
-        "/health" | "/dashboard" | "/status" | "/events" | "/v4/strategy-intents"
+        "/health"
+            | "/dashboard"
+            | "/status"
+            | "/events"
+            | "/performance/events"
+            | "/v4/strategy-intents"
     ) {
         return true;
     }
@@ -522,6 +529,8 @@ struct AdminServer {
     paused: Arc<AtomicBool>,
     metrics: Arc<Metrics>,
     intents: Option<crate::sundaev4::intents::IntentServiceHandle>,
+    /// The performance feed, when configured.
+    perf: Option<Arc<crate::performance::PerfHub>>,
     /// Peer address of the connection this (per-connection) clone serves.
     /// `None` only on the base template before a connection is accepted.
     remote_addr: Option<SocketAddr>,
@@ -1161,6 +1170,7 @@ impl AdminServer {
         match path.as_str() {
             "/dashboard" => self.serve_dashboard(),
             "/events" => self.serve_sse(),
+            "/performance/events" => self.serve_performance(),
             "/failures" => Self::json_response(
                 serde_json::to_string(&self.metrics.failures_snapshot()).unwrap(),
             ),
@@ -1437,6 +1447,28 @@ impl AdminServer {
             }
         });
 
+        Response::builder()
+            .header("Content-Type", "text/event-stream")
+            .header("Cache-Control", "no-cache")
+            .header("Connection", "keep-alive")
+            .header("Access-Control-Allow-Origin", "*")
+            .body(Either::Right(SseBody { rx }))
+            .unwrap()
+    }
+
+    /// The performance feed: a snapshot, then a batch of the page's events
+    /// per change. See [`crate::performance`].
+    fn serve_performance(&self) -> Response<ResponseBody> {
+        let Some(perf) = &self.perf else {
+            return Self::error_response(
+                hyper::StatusCode::NOT_FOUND,
+                "performance feed not configured",
+            );
+        };
+        // Room for the snapshot and a burst under load; a subscriber that
+        // stalls for longer is dropped (see `PerfHub::serve`).
+        let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(256);
+        perf.serve(tx);
         Response::builder()
             .header("Content-Type", "text/event-stream")
             .header("Cache-Control", "no-cache")
@@ -2271,6 +2303,7 @@ mod protocol_stats_tests {
             paused: Arc::new(AtomicBool::new(false)),
             metrics: Arc::new(Metrics::new()),
             intents: None,
+            perf: None,
             remote_addr: None,
         }
     }
@@ -2501,6 +2534,7 @@ mod listener_tests {
             paused: Arc::new(AtomicBool::new(false)),
             metrics: Arc::new(Metrics::new()),
             intents: None,
+            perf: None,
             remote_addr: None,
         }
     }

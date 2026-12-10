@@ -453,6 +453,11 @@
       "fee-settings-token": "0020128fca9286ff1fbd16cf4ad458e149d4f67de43eb5a4cf6613d9d8a81aed"
     }
   },
+  "performance": {
+    "extension-peer": "localhost:3001",
+    "network-magic": 164,
+    "extension-capacity-bytes": 2000000
+  },
   "acropolis": {
     "global": {
       "startup": {

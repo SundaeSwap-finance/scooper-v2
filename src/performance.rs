@@ -1,0 +1,1265 @@
+//! Performance feed: the chain's throughput, block by block, and the way of
+//! every Sundae order through it, for the DEX's Performance page.
+//!
+//! The page shows that the chain gets wider, not faster: more transactions
+//! per block, at the same latency. Under Leios each block can propose an
+//! extension (an endorser block). The next block certifies it if it comes
+//! late enough, which seals every transaction in it; a block that comes too
+//! soon seals only its own body, and proposes the rest again. Under Praos no
+//! block proposes an extension: every block seals its own body, and this feed
+//! reports that without change.
+//!
+//! Three readers feed one [`PerfHub`]:
+//!
+//! 1. The mempool monitor ([`crate::mempool`]) reports each order it sees,
+//!    with the time it saw it.
+//! 2. [`PerfBlockObserver`], a module on acropolis' block topic, reads each
+//!    block whole: its own body, the transactions of the extension it
+//!    certifies, and the extension it proposes.
+//! 3. [`run_extension_fetcher`] fetches, over leios-fetch, the body of each
+//!    extension a node offers over leios-notify: the hashes of its
+//!    transactions. That is the only way to see an order while it is
+//!    proposed. It is optional: without it, the feed has no "proposed"
+//!    stage, and a block's proposed count is known only once the next block
+//!    certifies it.
+//!
+//! The indexer's events give the last stage: the scoop that executed an
+//! order, or its cancellation.
+//!
+//! The hub sends the page's own event shapes (`TPerfEvent` in dex-v2's
+//! `src/pages/Performance/data/performance.types.ts`), so the page reads
+//! this feed with no translation.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use acropolis_common::BlockInfo;
+use acropolis_common::messages::{CardanoMessage, Message, RawBlockMessage};
+use anyhow::{Result, anyhow};
+use caryatid_sdk::{Context, Module, async_trait};
+use hyper::body::Bytes;
+use pallas_crypto::hash::{Hash, Hasher};
+use pallas_traverse::{Era, MultiEraBlock, MultiEraTx};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, mpsc};
+use tracing::{debug, info, warn};
+
+use crate::bigint::BigInt;
+use crate::cardano_types::AssetClass;
+use crate::events::IndexEvent;
+use crate::mempool::{ProtocolWatch, provisional_orders_from_tx};
+use crate::sundaev4::{Constraint, SundaeV4Order};
+
+/// Blocks kept for a new subscriber: about an hour and a half at musashi's
+/// ~20 s per block.
+const MAX_BLOCKS: usize = 300;
+/// Order events kept for a new subscriber. A few thousand orders: the page
+/// shows the newest 25 and draws about two minutes.
+const MAX_HISTORY: usize = 20_000;
+/// Orders the feed remembers, to tell its own orders from others when the
+/// indexer reports a scoop or a cancellation.
+const MAX_ORDERS: usize = 50_000;
+/// Indexer events kept while they wait for the block observer to report
+/// their block.
+const MAX_WAITING: usize = 10_000;
+/// Extensions whose transaction hashes are kept, newest first, so an order
+/// the mempool reports after its extension was fetched is still found in it.
+const KEPT_EXTENSIONS: usize = 3;
+/// Fetched extensions kept while they wait for the block observer to report
+/// the block that proposed them: the node offers an extension as soon as it
+/// holds it, which can be before acropolis publishes the block.
+const MAX_EARLY: usize = 8;
+
+/// Where the hub's batches go: one JSON array of events each.
+const CHANNEL_CAPACITY: usize = 1024;
+
+/// Config at `performance`; absent = no feed.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct PerformanceConfig {
+    /// A node to ask for the body of each proposed extension over
+    /// leios-fetch, as `host:port`. Absent: no "proposed" stage.
+    pub extension_peer: Option<String>,
+    /// That node's network magic.
+    pub network_magic: Option<u32>,
+    /// The most transaction bytes a block's own body holds: the protocol
+    /// parameter `maxBlockBodySize`. The page draws capacity from it.
+    #[serde(default = "default_body_capacity")]
+    pub body_capacity_bytes: u64,
+    /// The most transaction bytes an extension holds. Absent under Praos,
+    /// where no block proposes one.
+    pub extension_capacity_bytes: Option<u64>,
+}
+
+/// `maxBlockBodySize` on mainnet, preview and musashi.
+fn default_body_capacity() -> u64 {
+    90_112
+}
+
+// ── Event shapes ───────────────────────────────────────────────────────────
+
+/// One side of an order: an asset id (`ada.lovelace`, or `policy.name` in
+/// hex) and a raw quantity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Leg {
+    pub asset_id: String,
+    pub quantity: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerfBlock {
+    pub height: u64,
+    pub hash: String,
+    pub slot: u64,
+    /// Unix ms.
+    pub time: u64,
+    /// Every transaction the block seals: its body and the extension it
+    /// certifies.
+    pub tx_count: u64,
+    pub body_tx_count: u64,
+    /// Transactions in the extension of the block before, which this block
+    /// certifies. 0 when it certifies none.
+    pub certified_tx_count: u64,
+    /// Whether the block proposes an extension. Never, under Praos.
+    pub proposes: bool,
+    /// Transactions in the extension this block proposes. 0 for none, and
+    /// until the feed learns the count.
+    pub proposed_tx_count: u64,
+    /// The bytes of every transaction the block seals.
+    pub bytes: u64,
+    /// The fees of every transaction the block seals, in lovelace.
+    pub fees: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SealedBy {
+    Body,
+    Certificate,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum PerfEvent {
+    Block {
+        block: PerfBlock,
+    },
+    OrderSeen {
+        id: String,
+        /// Absent for an order with no single offered asset (a strategy).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        offered: Option<Leg>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        minimum: Option<Leg>,
+        at: u64,
+    },
+    /// The order is in the extension that the block at `height` proposes.
+    OrderProposed {
+        id: String,
+        height: u64,
+        at: u64,
+    },
+    OrderSealed {
+        id: String,
+        height: u64,
+        at: u64,
+        by: SealedBy,
+    },
+    OrderExecuted {
+        id: String,
+        /// The block that sealed the scoop.
+        height: u64,
+        at: u64,
+        scoop_tx: String,
+        pool_ids: Vec<String>,
+        scooper: String,
+    },
+    OrderCancelled {
+        id: String,
+        at: u64,
+    },
+    /// How many transaction bytes a block can seal: its own body, and the
+    /// extension it certifies (0 under Praos).
+    Limits {
+        body_bytes: u64,
+        extension_bytes: u64,
+    },
+    /// Transactions in the node's mempool that create no Sundae order.
+    Mempool {
+        count: u64,
+        at: u64,
+    },
+}
+
+// ── What the readers report ────────────────────────────────────────────────
+
+/// An order as the feed shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrderSummary {
+    /// `txHash#index`.
+    pub id: String,
+    pub offered: Option<Leg>,
+    pub minimum: Option<Leg>,
+}
+
+/// A transaction of a block, with the orders it creates.
+#[derive(Clone, Debug)]
+pub struct ObservedTx {
+    pub id: Hash<32>,
+    pub orders: Vec<OrderSummary>,
+    pub bytes: u64,
+    /// In lovelace.
+    pub fee: u64,
+}
+
+/// One block, read whole.
+#[derive(Clone, Debug)]
+pub struct BlockObservation {
+    pub height: u64,
+    pub hash: Hash<32>,
+    pub slot: u64,
+    /// Unix ms.
+    pub time: u64,
+    /// The transactions of its own body.
+    pub body: Vec<ObservedTx>,
+    /// The transactions of the extension it certifies.
+    pub endorsed: Vec<ObservedTx>,
+    /// The extension it proposes.
+    pub proposes: Option<Hash<32>>,
+}
+
+/// The key an extension's body gives a transaction: the blake2b-256 of the
+/// transaction's whole encoding (`block_transaction`), not its id.
+pub fn extension_key(raw_tx: &[u8]) -> Hash<32> {
+    Hasher::<256>::hash(raw_tx)
+}
+
+fn asset_id(asset: &AssetClass) -> String {
+    if asset.policy.is_empty() {
+        "ada.lovelace".to_string()
+    } else {
+        format!(
+            "{}.{}",
+            hex::encode(&asset.policy),
+            hex::encode(&asset.token)
+        )
+    }
+}
+
+fn leg(asset: &AssetClass, quantity: &BigInt) -> Leg {
+    Leg {
+        asset_id: asset_id(asset),
+        quantity: quantity.to_string(),
+    }
+}
+
+/// What the page shows of an order: the first offered asset, and the least
+/// of the first asset it accepts.
+pub fn summarize(order: &SundaeV4Order) -> OrderSummary {
+    let first = |legs: &[(AssetClass, BigInt)]| legs.first().map(|(a, q)| leg(a, q));
+    let (offered, minimum) = match &order.constraint {
+        Constraint::Swap {
+            offered,
+            remaining_offered,
+            min_received,
+            ..
+        } => (Some(leg(offered, remaining_offered)), first(min_received)),
+        Constraint::Deposit {
+            offered,
+            min_received,
+        }
+        | Constraint::Withdraw {
+            offered,
+            min_received,
+        }
+        | Constraint::Claim {
+            offered,
+            min_received,
+        } => (first(offered), first(min_received)),
+        Constraint::Strategy { .. } => (None, None),
+    };
+    OrderSummary {
+        id: order.input.to_string(),
+        offered,
+        minimum,
+    }
+}
+
+/// The orders a transaction creates, in every body it carries.
+pub fn orders_of(tx: &MultiEraTx, watch: &ProtocolWatch, slot: u64) -> Vec<OrderSummary> {
+    provisional_orders_from_tx(tx, watch, slot).iter().map(|(_, order)| summarize(order)).collect()
+}
+
+fn decode_tx(raw: &[u8]) -> Result<MultiEraTx<'_>> {
+    // Endorsed transactions arrive in their Dijkstra block form.
+    MultiEraTx::decode_for_era(Era::Dijkstra, raw)
+        .or_else(|_| MultiEraTx::decode(raw))
+        .map_err(|e| anyhow!("undecodable transaction: {e}"))
+}
+
+/// Read a block as acropolis publishes it.
+pub fn observe_block(
+    info: &BlockInfo,
+    raw: &RawBlockMessage,
+    watch: &ProtocolWatch,
+) -> Result<BlockObservation> {
+    let block = MultiEraBlock::decode(&raw.body)?;
+    let slot = block.slot();
+    let body = block
+        .txs()
+        .iter()
+        .map(|tx| ObservedTx {
+            id: tx.hash(),
+            orders: orders_of(tx, watch, slot),
+            bytes: tx.encode().len() as u64,
+            fee: tx.fee().unwrap_or(0),
+        })
+        .collect();
+    let mut endorsed = Vec::with_capacity(raw.endorsed_txs.len());
+    for bytes in &raw.endorsed_txs {
+        let tx = decode_tx(bytes)?;
+        endorsed.push(ObservedTx {
+            id: tx.hash(),
+            orders: orders_of(&tx, watch, slot),
+            bytes: bytes.len() as u64,
+            fee: tx.fee().unwrap_or(0),
+        });
+    }
+    Ok(BlockObservation {
+        height: block.number(),
+        hash: block.hash(),
+        slot,
+        time: info.timestamp * 1000,
+        body,
+        endorsed,
+        proposes: block.header().eb_announcement().map(|a| a.eb_hash),
+    })
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+// ── The hub ────────────────────────────────────────────────────────────────
+
+/// An order transaction not yet sealed.
+#[derive(Debug)]
+struct Pending {
+    orders: Vec<String>,
+    /// Its extension key, if the mempool gave its bytes.
+    key: Option<Hash<32>>,
+}
+
+#[derive(Default)]
+struct State {
+    /// Ascending by height.
+    blocks: VecDeque<PerfBlock>,
+    /// Order transactions not yet sealed, by transaction id.
+    pending: HashMap<Hash<32>, Pending>,
+    /// The same, by extension key.
+    by_key: HashMap<Hash<32>, Hash<32>>,
+    /// The orders this feed has reported, oldest first.
+    known: HashSet<String>,
+    known_order: VecDeque<String>,
+    /// Extensions proposed by recent blocks: hash → proposing height.
+    proposed: HashMap<Hash<32>, u64>,
+    /// The transaction keys of the newest fetched extensions, by proposing
+    /// height.
+    extensions: BTreeMap<u64, HashSet<Hash<32>>>,
+    /// Order events, serialized, for a new subscriber.
+    history: VecDeque<Arc<str>>,
+    /// Indexer events whose block the observer has not reported yet.
+    waiting: VecDeque<(u64, IndexEvent)>,
+    /// Fetched extensions whose proposing block the observer has not
+    /// reported yet: hash, transaction keys.
+    early: VecDeque<(Hash<32>, Vec<Hash<32>>)>,
+    /// Non-Sundae transactions in the mempool, as last sent, and when.
+    mempool: Option<(u64, u64)>,
+    /// The newest count, if not sent yet.
+    mempool_unsent: Option<u64>,
+}
+
+impl State {
+    fn block_at_slot(&self, slot: u64) -> Option<&PerfBlock> {
+        self.blocks.iter().rev().find(|b| b.slot == slot)
+    }
+
+    fn block_at_height(&self, height: u64) -> Option<&PerfBlock> {
+        self.blocks.iter().rev().find(|b| b.height == height)
+    }
+
+    /// Note an order, and say whether it is new to the feed.
+    fn learn(&mut self, id: &str) -> bool {
+        if !self.known.insert(id.to_string()) {
+            return false;
+        }
+        self.known_order.push_back(id.to_string());
+        while self.known_order.len() > MAX_ORDERS {
+            if let Some(old) = self.known_order.pop_front() {
+                self.known.remove(&old);
+            }
+        }
+        true
+    }
+
+    fn seen(&mut self, order: &OrderSummary, at: u64, out: &mut Vec<PerfEvent>) {
+        if self.learn(&order.id) {
+            out.push(PerfEvent::OrderSeen {
+                id: order.id.clone(),
+                offered: order.offered.clone(),
+                minimum: order.minimum.clone(),
+                at,
+            });
+        }
+    }
+
+    fn take_pending(&mut self, tx: &Hash<32>) -> Option<Vec<String>> {
+        let pending = self.pending.remove(tx)?;
+        if let Some(key) = pending.key {
+            self.by_key.remove(&key);
+        }
+        Some(pending.orders)
+    }
+
+    /// The scoop or cancellation of an order this feed reported.
+    fn spend(&self, event: &IndexEvent, block: &PerfBlock, out: &mut Vec<PerfEvent>) {
+        match event {
+            IndexEvent::V4OrderScooped {
+                order,
+                pool_ids,
+                tx_id,
+                scooper,
+            } => {
+                let id = order.input.to_string();
+                if self.known.contains(&id) {
+                    out.push(PerfEvent::OrderExecuted {
+                        id,
+                        height: block.height,
+                        at: block.time,
+                        scoop_tx: tx_id.clone(),
+                        pool_ids: pool_ids.iter().map(|p| p.to_string()).collect(),
+                        scooper: scooper.clone(),
+                    });
+                }
+            }
+            IndexEvent::V4OrderCancelled { order, .. } => {
+                let id = order.input.to_string();
+                if self.known.contains(&id) {
+                    out.push(PerfEvent::OrderCancelled { id, at: block.time });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Joins the readers into one stream of the page's events, and keeps enough
+/// of it for a new subscriber to draw the page at once.
+pub struct PerfHub {
+    state: Mutex<State>,
+    batches: broadcast::Sender<Arc<str>>,
+    limits: PerfEvent,
+}
+
+/// The mempool count is sent at most this often: under load it changes with
+/// every transaction.
+const MEMPOOL_EVERY_MS: u64 = 500;
+
+impl PerfHub {
+    pub fn new(body_bytes: u64, extension_bytes: u64) -> Self {
+        let (batches, _) = broadcast::channel(CHANNEL_CAPACITY);
+        Self {
+            state: Mutex::new(State::default()),
+            batches,
+            limits: PerfEvent::Limits {
+                body_bytes,
+                extension_bytes,
+            },
+        }
+    }
+
+    /// The mempool now holds `total` transactions. Those not known to
+    /// create Sundae orders are sent as a count, at most every
+    /// [`MEMPOOL_EVERY_MS`]; a count held back goes out with the next block.
+    pub fn mempool_size(&self, total: usize) {
+        let now = now_ms();
+        let mut state = self.state.lock().unwrap();
+        let count = (total as u64).saturating_sub(state.pending.len() as u64);
+        if state.mempool.is_some_and(|(sent, _)| sent == count) {
+            state.mempool_unsent = None;
+            return;
+        }
+        if state.mempool.is_some_and(|(_, at)| now < at + MEMPOOL_EVERY_MS) {
+            state.mempool_unsent = Some(count);
+            return;
+        }
+        state.mempool = Some((count, now));
+        state.mempool_unsent = None;
+        self.publish(&mut state, vec![PerfEvent::Mempool { count, at: now }]);
+    }
+
+    /// Send a batch, and keep its order events. Runs under the state lock,
+    /// so a subscriber's snapshot and its stream neither overlap nor leave
+    /// a gap.
+    fn publish(&self, state: &mut State, events: Vec<PerfEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        let mut batch = Vec::with_capacity(events.len());
+        for event in &events {
+            let json = serde_json::to_string(event).expect("events serialize");
+            if !matches!(
+                event,
+                PerfEvent::Block { .. } | PerfEvent::Mempool { .. } | PerfEvent::Limits { .. }
+            ) {
+                state.history.push_back(Arc::from(json.as_str()));
+            }
+            batch.push(json);
+        }
+        while state.history.len() > MAX_HISTORY {
+            state.history.pop_front();
+        }
+        // No subscriber is not an error.
+        let _ = self.batches.send(Arc::from(format!("[{}]", batch.join(","))));
+    }
+
+    /// The mempool holds a transaction that creates orders. `raw` is its
+    /// encoding, for its extension key.
+    pub fn mempool_tx(&self, tx: Hash<32>, raw: &[u8], orders: &[OrderSummary]) {
+        if orders.is_empty() {
+            return;
+        }
+        let now = now_ms();
+        let key = extension_key(raw);
+        let mut state = self.state.lock().unwrap();
+        if state.pending.contains_key(&tx) {
+            return;
+        }
+        let mut out = Vec::new();
+        for order in orders {
+            state.seen(order, now, &mut out);
+        }
+        let ids: Vec<String> = orders.iter().map(|o| o.id.clone()).collect();
+        // Already in a fetched extension: the mempool saw it late.
+        let proposer = state
+            .extensions
+            .iter()
+            .rev()
+            .find(|(_, keys)| keys.contains(&key))
+            .map(|(height, _)| *height);
+        if let Some(height) = proposer {
+            let at = state.block_at_height(height).map_or(now, |b| b.time);
+            for id in &ids {
+                out.push(PerfEvent::OrderProposed {
+                    id: id.clone(),
+                    height,
+                    at,
+                });
+            }
+        }
+        state.pending.insert(
+            tx,
+            Pending {
+                orders: ids,
+                key: Some(key),
+            },
+        );
+        state.by_key.insert(key, tx);
+        self.publish(&mut state, out);
+    }
+
+    /// A block, read whole.
+    pub fn block(&self, obs: BlockObservation) {
+        let mut state = self.state.lock().unwrap();
+        let mut out = Vec::new();
+
+        // A rollback: the new block replaces those at its height and above.
+        while state.blocks.back().is_some_and(|b| b.height >= obs.height) {
+            state.blocks.pop_back();
+        }
+
+        let certified = obs.endorsed.len() as u64;
+        // The block before proposed what this one certifies: its count is
+        // now known, if the fetcher did not give it already.
+        if certified > 0
+            && let Some(parent) = state.blocks.back_mut()
+            && parent.height + 1 == obs.height
+            && parent.proposed_tx_count == 0
+        {
+            parent.proposed_tx_count = certified;
+            out.push(PerfEvent::Block {
+                block: parent.clone(),
+            });
+        }
+
+        let block = PerfBlock {
+            height: obs.height,
+            hash: hex::encode(obs.hash),
+            slot: obs.slot,
+            time: obs.time,
+            tx_count: obs.body.len() as u64 + certified,
+            bytes: obs.body.iter().chain(&obs.endorsed).map(|tx| tx.bytes).sum(),
+            fees: obs.body.iter().chain(&obs.endorsed).map(|tx| tx.fee).sum(),
+            body_tx_count: obs.body.len() as u64,
+            certified_tx_count: certified,
+            proposes: obs.proposes.is_some(),
+            proposed_tx_count: 0,
+        };
+        state.blocks.push_back(block.clone());
+        while state.blocks.len() > MAX_BLOCKS {
+            state.blocks.pop_front();
+        }
+        out.push(PerfEvent::Block { block });
+
+        // The ledger applies the certified extension first, then the body.
+        for (txs, by) in [
+            (&obs.endorsed, SealedBy::Certificate),
+            (&obs.body, SealedBy::Body),
+        ] {
+            for tx in txs {
+                let ids = match state.take_pending(&tx.id) {
+                    Some(ids) => ids,
+                    None if tx.orders.is_empty() => continue,
+                    // Missed in the mempool: seen first here.
+                    None => {
+                        for order in &tx.orders {
+                            state.seen(order, obs.time, &mut out);
+                        }
+                        tx.orders.iter().map(|o| o.id.clone()).collect()
+                    }
+                };
+                for id in ids {
+                    out.push(PerfEvent::OrderSealed {
+                        id,
+                        height: obs.height,
+                        at: obs.time,
+                        by,
+                    });
+                }
+            }
+        }
+
+        if let Some(hash) = obs.proposes {
+            state.proposed.insert(hash, obs.height);
+            if let Some(at) = state.early.iter().position(|(early, _)| *early == hash)
+                && let Some((_, keys)) = state.early.remove(at)
+            {
+                Self::apply_extension(&mut state, obs.height, keys, &mut out);
+            }
+        }
+        let oldest = obs.height.saturating_sub(KEPT_EXTENSIONS as u64);
+        state.proposed.retain(|_, height| *height > oldest);
+        state.extensions.retain(|height, _| *height > oldest);
+
+        // Scoops and cancellations that came before their block.
+        let (ready, rest): (VecDeque<_>, VecDeque<_>) =
+            std::mem::take(&mut state.waiting).into_iter().partition(|(slot, _)| *slot <= obs.slot);
+        state.waiting = rest;
+        for (slot, event) in ready {
+            match state.block_at_slot(slot).cloned() {
+                Some(block) => state.spend(&event, &block, &mut out),
+                None => debug!(
+                    slot,
+                    "performance: no block at the slot of an indexer event"
+                ),
+            }
+        }
+
+        if let Some(count) = state.mempool_unsent.take() {
+            let now = now_ms();
+            state.mempool = Some((count, now));
+            out.push(PerfEvent::Mempool { count, at: now });
+        }
+
+        self.publish(&mut state, out);
+    }
+
+    /// The fetcher read the body of an extension: its transaction keys.
+    pub fn extension(&self, hash: Hash<32>, keys: Vec<Hash<32>>) {
+        let mut state = self.state.lock().unwrap();
+        let Some(&height) = state.proposed.get(&hash) else {
+            state.early.push_back((hash, keys));
+            while state.early.len() > MAX_EARLY {
+                state.early.pop_front();
+            }
+            return;
+        };
+        let mut out = Vec::new();
+        Self::apply_extension(&mut state, height, keys, &mut out);
+        self.publish(&mut state, out);
+    }
+
+    /// The block at `height` proposes these transactions: its count, and the
+    /// orders among them.
+    fn apply_extension(
+        state: &mut State,
+        height: u64,
+        keys: Vec<Hash<32>>,
+        out: &mut Vec<PerfEvent>,
+    ) {
+        let Some(block) = state.blocks.iter_mut().rev().find(|b| b.height == height) else {
+            return;
+        };
+        let at = block.time;
+        if block.proposed_tx_count != keys.len() as u64 {
+            block.proposed_tx_count = keys.len() as u64;
+            out.push(PerfEvent::Block {
+                block: block.clone(),
+            });
+        }
+        for key in &keys {
+            if let Some(tx) = state.by_key.get(key)
+                && let Some(pending) = state.pending.get(tx)
+            {
+                for id in &pending.orders {
+                    out.push(PerfEvent::OrderProposed {
+                        id: id.clone(),
+                        height,
+                        at,
+                    });
+                }
+            }
+        }
+        state.extensions.insert(height, keys.into_iter().collect());
+    }
+
+    /// A batch of the indexer's events, at a slot.
+    pub fn index_events(&self, slot: u64, events: &[IndexEvent]) {
+        let mut state = self.state.lock().unwrap();
+        let mut out = Vec::new();
+        for event in events {
+            if !matches!(
+                event,
+                IndexEvent::V4OrderScooped { .. } | IndexEvent::V4OrderCancelled { .. }
+            ) {
+                continue;
+            }
+            match state.block_at_slot(slot).cloned() {
+                Some(block) => state.spend(event, &block, &mut out),
+                None => {
+                    state.waiting.push_back((slot, event.clone()));
+                    while state.waiting.len() > MAX_WAITING {
+                        state.waiting.pop_front();
+                    }
+                }
+            }
+        }
+        self.publish(&mut state, out);
+    }
+
+    /// What a new subscriber needs to draw the page (the blocks, then the
+    /// order events kept), and the stream from there on.
+    pub fn subscribe(&self) -> (String, broadcast::Receiver<Arc<str>>) {
+        let state = self.state.lock().unwrap();
+        let json = |event: &PerfEvent| serde_json::to_string(event).expect("events serialize");
+        let mut parts = vec![json(&self.limits)];
+        parts.extend(state.blocks.iter().map(|block| {
+            serde_json::to_string(&PerfEvent::Block {
+                block: block.clone(),
+            })
+            .expect("events serialize")
+        }));
+        parts.extend(state.history.iter().map(|json| json.to_string()));
+        if let Some((count, at)) = state.mempool {
+            parts.push(json(&PerfEvent::Mempool { count, at }));
+        }
+        let receiver = self.batches.subscribe();
+        (format!("[{}]", parts.join(",")), receiver)
+    }
+
+    /// Stream this feed as server-sent events: one `snapshot`, then a
+    /// `batch` per change. A subscriber that falls too far behind is
+    /// dropped; its EventSource reconnects and starts again from a snapshot.
+    pub fn serve(self: &Arc<Self>, tx: mpsc::Sender<Bytes>) {
+        let (snapshot, mut batches) = self.subscribe();
+        tokio::spawn(async move {
+            let first = format!("event: snapshot\ndata: {snapshot}\n\n");
+            if tx.send(Bytes::from(first)).await.is_err() {
+                return;
+            }
+            let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            heartbeat.tick().await;
+            loop {
+                let message = tokio::select! {
+                    batch = batches.recv() => match batch {
+                        Ok(batch) => format!("event: batch\ndata: {batch}\n\n"),
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            debug!(n, "performance subscriber fell behind; dropping it");
+                            return;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return,
+                    },
+                    _ = heartbeat.tick() => "event: heartbeat\ndata: {}\n\n".to_string(),
+                };
+                if tx.send(Bytes::from(message)).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+/// Feed the indexer's scoops and cancellations to the hub.
+pub async fn run_index_feed(
+    hub: Arc<PerfHub>,
+    mut events: broadcast::Receiver<(u64, Vec<IndexEvent>)>,
+) {
+    loop {
+        match events.recv().await {
+            Ok((slot, batch)) => hub.index_events(slot, &batch),
+            Err(broadcast::error::RecvError::Lagged(n)) => {
+                warn!(n, "performance feed missed indexer events");
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+// ── The block observer ─────────────────────────────────────────────────────
+
+/// A module on acropolis' block topic. The indexer gets each block's
+/// transactions as one list; this module gets the block as published, with
+/// the certified extension's transactions apart from the body's.
+#[derive(Clone)]
+pub struct PerfBlockObserver {
+    /// `None`: the feed is off, and the module subscribes to nothing.
+    feed: Option<(Arc<PerfHub>, Arc<ProtocolWatch>)>,
+}
+
+impl PerfBlockObserver {
+    pub const NAME: &'static str = "performance-block-observer";
+
+    pub fn new(feed: Option<(Arc<PerfHub>, Arc<ProtocolWatch>)>) -> Self {
+        Self { feed }
+    }
+}
+
+#[async_trait]
+impl Module<Message> for PerfBlockObserver {
+    fn get_name(&self) -> &'static str {
+        Self::NAME
+    }
+
+    fn get_description(&self) -> &'static str {
+        "Reads each block whole for the performance feed"
+    }
+
+    async fn init(
+        &self,
+        context: Arc<Context<Message>>,
+        config: Arc<config::Config>,
+    ) -> Result<()> {
+        let Some((hub, watch)) = self.feed.clone() else {
+            return Ok(());
+        };
+        let topic = config
+            .get_string("subscribe-topic")
+            .unwrap_or_else(|_| "cardano.block.proposed".to_string());
+        let mut subscription = context.subscribe(&topic).await?;
+        context.run(async move {
+            loop {
+                let Ok((_, message)) = subscription.read().await else {
+                    return;
+                };
+                if let Message::Cardano((info, CardanoMessage::BlockAvailable(raw))) =
+                    message.as_ref()
+                {
+                    match observe_block(info, raw, &watch) {
+                        Ok(observation) => hub.block(observation),
+                        Err(e) => {
+                            warn!(block = info.number, "performance: unreadable block: {e:#}")
+                        }
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+}
+
+// ── The extension fetcher ──────────────────────────────────────────────────
+
+/// How often the fetcher lets pallas-network2 act. It asks leios-notify for
+/// the next notification on each turn, one at a time, so this paces the
+/// offers too: votes come as notifications as well.
+const FETCHER_TURN: Duration = Duration::from_millis(100);
+
+/// Fetch the body of each extension a node offers, and give the hub its
+/// transaction keys. One connection, kept open; on failure it reconnects,
+/// and the extensions offered meanwhile are lost: their orders go from the
+/// mempool to sealed with no "proposed" stage.
+///
+/// Only offered extensions are fetched. An extension the node does not hold
+/// (one it did not get in time, or one that lapsed) is never asked for: a
+/// request for it is a protocol error, and the node closes the connection.
+pub async fn run_extension_fetcher(peer: String, magic: u32, hub: Arc<PerfHub>) {
+    use pallas_network2::behavior::initiator::{
+        Config as HandshakeConfig, HandshakeBehavior, InitiatorBehavior, InitiatorCommand,
+        InitiatorEvent,
+    };
+    use pallas_network2::interface::TcpInterface;
+    use pallas_network2::protocol::{Point, handshake::n2n::VersionTable, leiosfetch, leiosnotify};
+    use pallas_network2::{Manager, PeerId};
+    use pallas_primitives::dijkstra::EndorserBlock;
+
+    let Ok(peer_id) = peer.parse::<PeerId>() else {
+        warn!(
+            peer,
+            "performance: bad extension-peer address; no proposed stage"
+        );
+        return;
+    };
+    loop {
+        let behavior = InitiatorBehavior {
+            handshake: HandshakeBehavior::new(HandshakeConfig {
+                supported_version: VersionTable::v11_and_above_with_query(magic.into(), false),
+            })
+            .with_timeout(Duration::from_secs(10)),
+            ..Default::default()
+        };
+        let mut manager = Manager::new(
+            TcpInterface::with_connect_timeout(Duration::from_secs(10)),
+            behavior,
+        );
+        manager.execute(InitiatorCommand::IncludePeer(peer_id.clone()));
+        info!(peer, "performance: following offered extensions");
+        let mut turn = tokio::time::interval(FETCHER_TURN);
+        let ended = loop {
+            tokio::select! {
+                _ = turn.tick() => manager.execute(InitiatorCommand::Housekeeping),
+                event = manager.poll_next() => match event {
+                    Some(InitiatorEvent::EbNotification(
+                        _,
+                        leiosnotify::Notification::BlockOffer(point, _size),
+                    )) => {
+                        debug!(?point, "performance: extension offered");
+                        manager.execute(InitiatorCommand::FetchEb(peer_id.clone(), point));
+                    }
+                    Some(InitiatorEvent::EbFetched(
+                        _,
+                        Point::Specific(_, hash),
+                        leiosfetch::Response::Block(body),
+                    )) => {
+                        let Ok(hash) = <[u8; 32]>::try_from(hash.as_slice()) else {
+                            continue;
+                        };
+                        match pallas_codec::minicbor::decode::<EndorserBlock>(body.raw_bytes()) {
+                            Ok(eb) => {
+                                let keys = eb.iter().map(|(key, _)| *key).collect();
+                                hub.extension(Hash::new(hash), keys);
+                            }
+                            Err(e) => warn!("performance: undecodable extension: {e}"),
+                        }
+                    }
+                    Some(InitiatorEvent::PeerDisconnected(_, reason)) => break format!("{reason:?}"),
+                    _ => {}
+                },
+            }
+        };
+        warn!(
+            peer,
+            ended, "performance: extension peer disconnected; reconnecting"
+        );
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hash(n: u8) -> Hash<32> {
+        Hash::new([n; 32])
+    }
+
+    fn order(id: &str) -> OrderSummary {
+        OrderSummary {
+            id: id.to_string(),
+            offered: Some(Leg {
+                asset_id: "ada.lovelace".into(),
+                quantity: "10".into(),
+            }),
+            minimum: None,
+        }
+    }
+
+    fn tx(n: u8, orders: &[&str]) -> ObservedTx {
+        ObservedTx {
+            id: hash(n),
+            orders: orders.iter().map(|id| order(id)).collect(),
+            bytes: 300,
+            fee: 170_000,
+        }
+    }
+
+    fn block(height: u64, body: Vec<ObservedTx>, endorsed: Vec<ObservedTx>) -> BlockObservation {
+        BlockObservation {
+            height,
+            hash: hash(200 + height as u8),
+            slot: height * 20,
+            time: height * 20_000,
+            body,
+            endorsed,
+            proposes: Some(hash(100 + height as u8)),
+        }
+    }
+
+    /// Every event the hub sent, in order.
+    fn events(receiver: &mut broadcast::Receiver<Arc<str>>) -> Vec<serde_json::Value> {
+        let mut all = Vec::new();
+        while let Ok(batch) = receiver.try_recv() {
+            let parsed: Vec<serde_json::Value> = serde_json::from_str(&batch).unwrap();
+            all.extend(parsed);
+        }
+        all
+    }
+
+    fn types(events: &[serde_json::Value]) -> Vec<String> {
+        events.iter().map(|e| e["type"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn an_order_goes_from_the_mempool_through_a_lapsed_proposal_to_a_certificate() {
+        let hub = PerfHub::new(90_112, 0);
+        let (_, mut rx) = hub.subscribe();
+        let raw = b"order tx".as_slice();
+        let key = extension_key(raw);
+
+        hub.mempool_tx(hash(1), raw, &[order("aa#0")]);
+        hub.block(block(10, vec![], vec![]));
+        hub.extension(hash(110), vec![key, hash(50)]);
+        // Block 11 comes too soon: it proposes the order again.
+        hub.block(block(11, vec![tx(2, &[])], vec![]));
+        hub.extension(hash(111), vec![key]);
+        // Block 12 certifies block 11's extension.
+        hub.block(block(12, vec![], vec![tx(1, &["aa#0"])]));
+
+        let all = events(&mut rx);
+        assert_eq!(
+            types(&all),
+            [
+                "orderSeen",
+                "block",
+                "block",
+                "orderProposed",
+                "block",
+                "block",
+                "orderProposed",
+                "block",
+                "orderSealed",
+            ]
+        );
+        assert_eq!(all[3]["height"], 10);
+        assert_eq!(all[2]["block"]["proposedTxCount"], 2);
+        assert_eq!(all[1]["block"]["proposes"], true);
+        assert_eq!(all[6]["height"], 11);
+        assert_eq!(all[7]["block"]["certifiedTxCount"], 1);
+        assert_eq!(all[7]["block"]["txCount"], 1);
+        assert_eq!(all[8]["by"], "certificate");
+        assert_eq!(all[8]["height"], 12);
+        assert!(hub.state.lock().unwrap().pending.is_empty());
+        assert!(hub.state.lock().unwrap().by_key.is_empty());
+    }
+
+    #[test]
+    fn an_order_missed_in_the_mempool_is_seen_where_its_block_seals_it() {
+        let hub = PerfHub::new(90_112, 0);
+        let (_, mut rx) = hub.subscribe();
+        hub.block(block(5, vec![tx(3, &["bb#0", "bb#1"])], vec![]));
+        let all = events(&mut rx);
+        assert_eq!(
+            types(&all),
+            [
+                "block",
+                "orderSeen",
+                "orderSeen",
+                "orderSealed",
+                "orderSealed"
+            ]
+        );
+        assert_eq!(all[1]["at"], 100_000);
+        assert_eq!(all[3]["by"], "body");
+        assert_eq!(all[1]["offered"]["assetId"], "ada.lovelace");
+        assert!(all[1].get("minimum").is_none());
+    }
+
+    #[test]
+    fn a_certificate_gives_the_proposing_block_its_count() {
+        let hub = PerfHub::new(90_112, 0);
+        let (_, mut rx) = hub.subscribe();
+        hub.block(block(1, vec![], vec![]));
+        hub.block(block(2, vec![], vec![tx(4, &[]), tx(5, &[])]));
+        let all = events(&mut rx);
+        assert_eq!(types(&all), ["block", "block", "block"]);
+        assert_eq!(all[1]["block"]["height"], 1);
+        assert_eq!(all[1]["block"]["proposedTxCount"], 2);
+    }
+
+    #[test]
+    fn a_rollback_replaces_the_blocks_from_its_height() {
+        let hub = PerfHub::new(90_112, 0);
+        hub.block(block(1, vec![], vec![]));
+        hub.block(block(2, vec![], vec![]));
+        hub.block(block(3, vec![], vec![]));
+        hub.block(BlockObservation {
+            hash: hash(9),
+            ..block(2, vec![], vec![])
+        });
+        let heights: Vec<u64> = hub.state.lock().unwrap().blocks.iter().map(|b| b.height).collect();
+        assert_eq!(heights, [1, 2]);
+    }
+
+    #[test]
+    fn a_new_subscriber_gets_the_blocks_then_the_order_events() {
+        let hub = PerfHub::new(90_112, 0);
+        hub.block(block(1, vec![tx(6, &["cc#0"])], vec![]));
+        let (snapshot, _) = hub.subscribe();
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(&snapshot).unwrap();
+        assert_eq!(
+            types(&parsed),
+            ["limits", "block", "orderSeen", "orderSealed"]
+        );
+        assert_eq!(parsed[0]["bodyBytes"], 90_112);
+        assert_eq!(parsed[1]["block"]["bytes"], 300);
+        assert_eq!(parsed[1]["block"]["fees"], 170_000);
+    }
+
+    #[test]
+    fn the_mempool_count_leaves_out_sundae_orders_and_is_held_back_under_load() {
+        let hub = PerfHub::new(90_112, 0);
+        let (_, mut rx) = hub.subscribe();
+        hub.mempool_tx(hash(1), b"order", &[order("ee#0")]);
+        hub.mempool_size(10);
+        // Within the interval: held back, then sent with the next block.
+        hub.mempool_size(12);
+        hub.block(BlockObservation {
+            proposes: None,
+            ..block(1, vec![], vec![])
+        });
+        let all = events(&mut rx);
+        assert_eq!(types(&all), ["orderSeen", "mempool", "block", "mempool"]);
+        assert_eq!(all[1]["count"], 9);
+        assert_eq!(all[3]["count"], 11);
+        let (snapshot, _) = hub.subscribe();
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(&snapshot).unwrap();
+        assert_eq!(parsed.last().unwrap()["count"], 11);
+    }
+
+    #[test]
+    fn an_extension_fetched_before_its_block_waits_for_it() {
+        let hub = PerfHub::new(90_112, 0);
+        let (_, mut rx) = hub.subscribe();
+        let raw = b"order tx".as_slice();
+        hub.mempool_tx(hash(1), raw, &[order("dd#0")]);
+        // Offered and fetched before acropolis publishes block 7.
+        hub.extension(hash(107), vec![extension_key(raw)]);
+        hub.block(block(7, vec![], vec![]));
+        let all = events(&mut rx);
+        assert_eq!(
+            types(&all),
+            ["orderSeen", "block", "block", "orderProposed"]
+        );
+        assert_eq!(all[2]["block"]["proposedTxCount"], 1);
+        assert_eq!(all[3]["height"], 7);
+    }
+
+    /// Against a live musashi node: the keys of an extension's body are the
+    /// blake2b-256 of its transactions' bytes, as leios-fetch serves them.
+    /// Run with `PERF_PEER=host:3001 cargo test --bin scooper-v2 extension_keys -- --ignored`.
+    /// It reads block 28519 of the respun musashi, which proposes an
+    /// extension that block 28520 certifies.
+    #[tokio::test]
+    #[ignore]
+    async fn extension_keys_are_the_hashes_of_its_transactions() {
+        use pallas_network2::behavior::initiator::{
+            Config as HandshakeConfig, HandshakeBehavior, InitiatorBehavior, InitiatorCommand,
+            InitiatorEvent,
+        };
+        use pallas_network2::interface::TcpInterface;
+        use pallas_network2::protocol::{Point, handshake::n2n::VersionTable, leiosfetch};
+        use pallas_network2::{Manager, PeerId};
+        use pallas_primitives::dijkstra::EndorserBlock;
+        use pallas_traverse::MultiEraHeader;
+
+        let peer: PeerId = std::env::var("PERF_PEER").unwrap().parse().unwrap();
+        let behavior = InitiatorBehavior {
+            handshake: HandshakeBehavior::new(HandshakeConfig {
+                supported_version: VersionTable::v11_and_above_with_query(164, false),
+            }),
+            ..Default::default()
+        };
+        let mut manager = Manager::new(
+            TcpInterface::with_connect_timeout(Duration::from_secs(10)),
+            behavior,
+        );
+        manager.execute(InitiatorCommand::IncludePeer(peer.clone()));
+        // Block 28518: the next header is 28519's.
+        let from = Point::Specific(
+            596286,
+            hex::decode("9d645283b3f7fe950aeebc6f95ed79ebbe637d5c04eeead64405f7a92783e6b6")
+                .unwrap(),
+        );
+        manager.execute(InitiatorCommand::StartSync(vec![from]));
+        let mut turn = tokio::time::interval(Duration::from_millis(100));
+        let mut keys: Option<Vec<Hash<32>>> = None;
+        let mut eb: Option<Point> = None;
+        let deadline = tokio::time::sleep(Duration::from_secs(60));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => panic!("timed out; keys {:?}", keys.as_ref().map(Vec::len)),
+                _ = turn.tick() => manager.execute(InitiatorCommand::Housekeeping),
+                event = manager.poll_next() => match event {
+                    Some(InitiatorEvent::IntersectionFound(..) | InitiatorEvent::RollbackReceived(..)) => {
+                        manager.execute(InitiatorCommand::ContinueSync(peer.clone()));
+                    }
+                    Some(InitiatorEvent::BlockHeaderReceived(_, header, _)) if eb.is_none() => {
+                        let header = MultiEraHeader::decode(header.variant, None, &header.cbor).unwrap();
+                        if header.number() != 28519 {
+                            manager.execute(InitiatorCommand::ContinueSync(peer.clone()));
+                            continue;
+                        }
+                        let hash = header.eb_announcement().expect("28519 proposes").eb_hash;
+                        let point = Point::Specific(header.slot(), hash.to_vec());
+                        eb = Some(point.clone());
+                        manager.execute(InitiatorCommand::FetchEb(peer.clone(), point));
+                    }
+                    Some(InitiatorEvent::EbFetched(_, point, leiosfetch::Response::Block(body))) => {
+                        let body: EndorserBlock =
+                            pallas_codec::minicbor::decode(body.raw_bytes()).unwrap();
+                        let all: Vec<Hash<32>> = body.iter().map(|(key, _)| *key).collect();
+                        let count = all.len();
+                        keys = Some(all);
+                        manager.execute(InitiatorCommand::FetchEbTxs(
+                            peer.clone(),
+                            point,
+                            leiosfetch::Bitmaps::all(count),
+                        ));
+                    }
+                    Some(InitiatorEvent::EbFetched(_, _, leiosfetch::Response::BlockTxs { txs })) => {
+                        let keys = keys.expect("the body came first");
+                        let hashed: Vec<Hash<32>> =
+                            txs.iter().map(|tx| extension_key(tx.raw_bytes())).collect();
+                        assert_eq!(keys.len(), 1533);
+                        assert_eq!(hashed, keys);
+                        // And the scooper can read them as transactions.
+                        for tx in &txs {
+                            decode_tx(tx.raw_bytes()).unwrap();
+                        }
+                        return;
+                    }
+                    Some(InitiatorEvent::PeerDisconnected(_, reason)) => panic!("disconnected: {reason:?}"),
+                    _ => {}
+                },
+            }
+        }
+    }
+}

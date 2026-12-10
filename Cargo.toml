@@ -34,6 +34,8 @@ pallas-codec = "1.5.0"
 pallas-crypto = "1.5.0"
 pallas-primitives = { version = "1.5.0", features = ["unstable"] }
 pallas-network = { version = "1.5.0", features = ["unstable"] }
+# Leios: leios-fetch, for the performance feed's proposed extensions.
+pallas-network2 = { version = "1.5.0", features = ["unstable"] }
 # Not used directly: acropolis pulls it, and it must follow pallas-network's
 # `unstable` or its matches on the network types stop being exhaustive.
 pallas-hardano = { version = "1.5.0", features = ["unstable"] }

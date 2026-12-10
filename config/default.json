@@ -26,7 +26,8 @@
         "download-max-age": "never"
       },
       "block-unpacker": {},
-      "custom-indexer": {}
+      "custom-indexer": {},
+      "performance-block-observer": {}
     },
     "message-bus": {
       "internal": {

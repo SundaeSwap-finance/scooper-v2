@@ -605,6 +605,7 @@ pub async fn run_mempool_monitor(
     events: tokio::sync::broadcast::Receiver<(u64, Vec<IndexEvent>)>,
     event_tx: tokio::sync::broadcast::Sender<(u64, Vec<IndexEvent>)>,
     provisional: Option<SharedProvisional>,
+    perf: Option<Arc<crate::performance::PerfHub>>,
     metrics: Arc<Metrics>,
     shutdown: CancellationToken,
 ) {
@@ -617,7 +618,16 @@ pub async fn run_mempool_monitor(
         event_tx.clone(),
         metrics.clone(),
     );
-    let monitor = monitor_loop(cfg, watch, v4_state, seen, provisional, event_tx, metrics);
+    let monitor = monitor_loop(
+        cfg,
+        watch,
+        v4_state,
+        seen,
+        provisional,
+        perf,
+        event_tx,
+        metrics,
+    );
 
     tokio::select! {
         _ = shutdown.cancelled() => info!("mempool monitor shutting down"),
@@ -628,12 +638,14 @@ pub async fn run_mempool_monitor(
 
 /// Outer reconnect loop: the node restarting (or the socket perms changing)
 /// must degrade to warnings, never take the scooper down.
+#[allow(clippy::too_many_arguments)]
 async fn monitor_loop(
     cfg: MempoolMonitorConfig,
     watch: ProtocolWatch,
     v4_state: Arc<tokio::sync::Mutex<SundaeV4HistoricalState>>,
     seen: Arc<std::sync::Mutex<SeenMap>>,
     provisional: Option<SharedProvisional>,
+    perf: Option<Arc<crate::performance::PerfHub>>,
     event_tx: tokio::sync::broadcast::Sender<(u64, Vec<IndexEvent>)>,
     metrics: Arc<Metrics>,
 ) {
@@ -650,6 +662,7 @@ async fn monitor_loop(
                     &v4_state,
                     &seen,
                     provisional.as_ref(),
+                    perf.as_deref(),
                     &event_tx,
                     &metrics,
                 )
@@ -675,12 +688,14 @@ fn decode_mempool_tx(era: u8, raw: &[u8]) -> anyhow::Result<MultiEraTx<'_>> {
     Ok(MultiEraTx::decode_for_era(era, raw)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn watch_mempool(
     client: &mut pallas_network::facades::NodeClient,
     watch: &ProtocolWatch,
     v4_state: &Arc<tokio::sync::Mutex<SundaeV4HistoricalState>>,
     seen: &Arc<std::sync::Mutex<SeenMap>>,
     provisional: Option<&SharedProvisional>,
+    perf: Option<&crate::performance::PerfHub>,
     event_tx: &tokio::sync::broadcast::Sender<(u64, Vec<IndexEvent>)>,
     metrics: &Arc<Metrics>,
 ) -> anyhow::Result<()> {
@@ -779,15 +794,21 @@ async fn watch_mempool(
                 pool_spends = class.pool_spends,
                 "mempool: relevant tx observed",
             );
+            // Parsed once, for the dispatcher and the performance feed.
+            let created = if class.order_creates > 0 && (provisional.is_some() || perf.is_some()) {
+                provisional_orders_from_tx(&tx, watch, tip_slot)
+            } else {
+                Vec::new()
+            };
+            if let Some(perf) = perf {
+                let orders: Vec<_> =
+                    created.iter().map(|(_, order)| crate::performance::summarize(order)).collect();
+                perf.mempool_tx(tx.hash(), raw, &orders);
+            }
             if let Some(p) = provisional {
                 // Parse order outputs into dispatch candidates, record order
                 // spends, and predict pool states — as one unit keyed by
                 // this tx.
-                let created = if class.order_creates > 0 {
-                    provisional_orders_from_tx(&tx, watch, tip_slot)
-                } else {
-                    Vec::new()
-                };
                 let spent: Vec<crate::cardano_types::TransactionInput> = if class.order_spends > 0 {
                     tx.inputs()
                         .iter()
@@ -851,6 +872,10 @@ async fn watch_mempool(
                     gone_at: None,
                 },
             );
+        }
+
+        if let Some(perf) = perf {
+            perf.mempool_size(current.len());
         }
 
         // Anything we knew that the fresh snapshot no longer contains was

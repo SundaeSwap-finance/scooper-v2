@@ -32,6 +32,7 @@ mod instrumentation;
 mod mempool;
 mod metrics;
 mod multisig;
+mod performance;
 mod persistence;
 mod scooper;
 mod server;
@@ -217,6 +218,52 @@ async fn run() -> Result<()> {
         });
     }
 
+    // The performance feed needs the v4 protocol, to know its orders.
+    let perf = match (&config.performance, protocol.v4.as_ref()) {
+        (Some(perf_cfg), Some(v4)) => {
+            let watch = Arc::new(mempool::ProtocolWatch {
+                pool_script_hash: v4.pool_script_hash,
+                order_script_hashes: v4.order_script_hashes.clone(),
+                constraint_hashes: v4
+                    .execution
+                    .as_ref()
+                    .map(|e| crate::sundaev4::ConstraintHashes::from_scripts(&e.module_scripts))
+                    .unwrap_or_default(),
+            });
+            let hub = Arc::new(performance::PerfHub::new(
+                perf_cfg.body_capacity_bytes,
+                perf_cfg.extension_capacity_bytes.unwrap_or(0),
+            ));
+            match (&perf_cfg.extension_peer, perf_cfg.network_magic) {
+                (Some(peer), Some(magic)) => {
+                    tokio::spawn(performance::run_extension_fetcher(
+                        peer.clone(),
+                        magic,
+                        hub.clone(),
+                    ));
+                }
+                (Some(_), None) => {
+                    warn!(
+                        "performance.extension-peer set without network-magic; no proposed stage"
+                    );
+                }
+                _ => {}
+            }
+            tokio::spawn(performance::run_index_feed(
+                hub.clone(),
+                event_tx.subscribe(),
+            ));
+            info!("performance feed enabled");
+            Some((hub, watch))
+        }
+        (Some(_), None) => {
+            warn!("performance feed needs protocol.v4; off");
+            None
+        }
+        _ => None,
+    };
+    let perf_hub = perf.as_ref().map(|(hub, _)| hub.clone());
+
     // Captured before `protocol` moves into manager_loop.
     let mempool_spawn = protocol.v4.as_ref().and_then(|v4| {
         v4.mempool.clone().map(|cfg| {
@@ -261,6 +308,7 @@ async fn run() -> Result<()> {
         config.acropolis_config()?,
         protocol,
         persistence.clone(),
+        perf,
         shutdown.child_token(),
     ));
     let v4_fee = v4_execution.as_ref().map(|e| e.fee);
@@ -289,6 +337,7 @@ async fn run() -> Result<()> {
             event_tx.subscribe(),
             event_tx.clone(),
             provisional,
+            perf_hub.clone(),
             metrics.clone(),
             shutdown.child_token(),
         ));
@@ -332,6 +381,7 @@ async fn run() -> Result<()> {
         paused.clone(),
         metrics.clone(),
         intents.clone(),
+        perf_hub,
         shutdown.child_token(),
     ));
 
@@ -383,6 +433,7 @@ async fn manager_loop(
     config: Arc<::config::Config>,
     protocol: ProtocolConfig,
     persistence: Arc<dyn Persistence>,
+    perf: Option<(Arc<performance::PerfHub>, Arc<mempool::ProtocolWatch>)>,
     shutdown: CancellationToken,
 ) {
     let mut force_restart = false;
@@ -400,6 +451,8 @@ async fn manager_loop(
         MithrilSnapshotFetcher::register(&mut process);
         BlockUnpacker::register(&mut process);
         PeerNetworkInterface::register(&mut process);
+        // Registered whatever the config: `config/default.json` names it.
+        process.register(Arc::new(performance::PerfBlockObserver::new(perf.clone())));
 
         let indexer = Arc::new(CustomIndexer::new(persistence.cursor_store()));
         process.register(indexer.clone());

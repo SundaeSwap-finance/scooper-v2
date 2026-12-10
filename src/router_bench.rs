@@ -28,6 +28,7 @@ mod instrumentation;
 mod mempool;
 mod metrics;
 mod multisig;
+mod performance;
 mod persistence;
 mod scooper;
 mod server;

@@ -55,6 +55,9 @@ pub struct AppConfig {
     pub persistence: PersistenceConfig,
     pub protocol: ProtocolConfig,
     pub server: ServerConfig,
+    /// The performance feed (`/performance/events`); absent = off.
+    #[serde(default)]
+    pub performance: Option<crate::performance::PerformanceConfig>,
     #[serde(default)]
     pub acropolis: config::Map<String, config::Value>,
 }

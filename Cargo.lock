@@ -5616,6 +5616,7 @@ dependencies = [
  "pallas-crypto",
  "pallas-hardano",
  "pallas-network",
+ "pallas-network2",
  "pallas-primitives",
  "pallas-traverse",
  "plutus-parser",
