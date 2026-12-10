@@ -35,7 +35,7 @@ use crate::{
 };
 
 /// How close (in slots) we need to be to the network tip to consider ourselves synced.
-const SYNC_TOLERANCE_SLOTS: u64 = 10;
+pub(crate) const SYNC_TOLERANCE_SLOTS: u64 = 10;
 
 /// Log sync progress every N event batches to avoid log spam.
 const SYNC_LOG_INTERVAL: u64 = 500;
