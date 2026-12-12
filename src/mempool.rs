@@ -336,6 +336,27 @@ impl ProvisionalState {
         self.pools.get(input).filter(|fp| !fp.gone).map(|fp| fp.source_tx.as_slice())
     }
 
+    /// Whether pool UTxO `from` leads to `target`: they are the same UTxO,
+    /// or live mempool scoops spend one after the other from `from` to
+    /// `target`.
+    pub fn reaches(
+        &self,
+        from: &crate::cardano_types::TransactionInput,
+        target: &crate::cardano_types::TransactionInput,
+    ) -> bool {
+        let mut at = from;
+        for _ in 0..=self.pools.len() {
+            if at == target {
+                return true;
+            }
+            match self.pools.get(at).filter(|fp| !fp.gone) {
+                Some(fp) => at = &fp.pool.input,
+                None => return false,
+            }
+        }
+        false
+    }
+
     /// The tip of the mempool chain that starts at pool UTxO `from`: follow
     /// each live tx that spends the current UTxO to the UTxO it creates.
     /// None when no live tx spends `from`. Each step is one map lookup; the
@@ -1215,6 +1236,11 @@ mod tests {
         assert_eq!(state.pool_tip(&base_input).unwrap().source_tx, foreign_tx3);
         assert_eq!(state.pool_tip(&mid_input).unwrap().source_tx, foreign_tx3);
         assert_eq!(state.live_pool_links().count(), 3);
+
+        // The confirmed UTxO leads to each link's output, and not back.
+        assert!(state.reaches(&base_input, &tip2_input));
+        assert!(state.reaches(&mid_input, &mid_input));
+        assert!(!state.reaches(&tip2_input, &mid_input));
 
         // The tip leaves the mempool: the walk stops one link earlier.
         state.set_gone(&foreign_tx3, true);

@@ -89,6 +89,12 @@ impl ChainTracker {
         }
     }
 
+    /// The pool UTxO that the first in-flight tx of this pool's chain spends.
+    pub fn chain_root_spent(&self, pool_ident: &Ident) -> Option<&TransactionInput> {
+        let first = self.chains.get(pool_ident)?.first()?;
+        first.spent_pools.iter().find(|(i, _)| i == pool_ident).map(|(_, s)| s)
+    }
+
     /// Every pool UTxO an in-flight tx spends, with its pool.
     pub fn in_flight_pool_spends(&self) -> impl Iterator<Item = (&Ident, &TransactionInput)> {
         self.chains.values().flatten().flat_map(|tx| tx.spent_pools.iter().map(|(i, s)| (i, s)))

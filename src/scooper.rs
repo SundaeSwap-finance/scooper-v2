@@ -717,12 +717,23 @@ impl Scooper {
                     // Check if this update settles one of our in-flight txs
                     if let Some(tx_hash) = self.v4_chain_tracker.find_settled_tx(&id, &pool.input) {
                         self.v4_chain_tracker.confirm_settlement(&id, &tx_hash);
-                    } else if self.v4_chain_tracker.latest_predicted_pool(&id).is_some() {
-                        // Pool was updated but doesn't match any of our
-                        // in-flight txs — a competitor scooped, discard chain
-                        // (cascade to related pools in multi-pool txs)
-                        info!(pool = %id, "v4 pool updated by competitor, discarding chain");
-                        self.v4_chain_tracker.discard_chain_and_related(&id);
+                    } else if let Some(root) = self.v4_chain_tracker.chain_root_spent(&id) {
+                        // Another scoop settled. Our chain is still good if
+                        // it builds on that scoop: the pool's new UTxO leads,
+                        // through the mempool, to the UTxO our chain's first
+                        // tx spends. Otherwise that scoop took our input:
+                        // discard the chain, and the chains of the other
+                        // pools its txs touch.
+                        let builds_on = self
+                            .v4_provisional
+                            .as_ref()
+                            .is_some_and(|p| p.lock().unwrap().reaches(&pool.input, root));
+                        if builds_on {
+                            debug!(pool = %id, "a scoop our chain builds on settled");
+                        } else {
+                            info!(pool = %id, "v4 pool updated by competitor, discarding chain");
+                            self.v4_chain_tracker.discard_chain_and_related(&id);
+                        }
                     }
                 }
                 IndexEvent::V4PoolRemoved { id, .. } => {
