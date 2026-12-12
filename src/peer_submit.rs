@@ -639,6 +639,9 @@ mod tests {
 
     /// Our side against pallas's TxSubmission server over loopback: the
     /// server plays an upstream relay.
+    // Newer pallas deprecates `PeerServer::accept` (no handshake deadline);
+    // a loopback test does not need one.
+    #[allow(deprecated)]
     #[tokio::test]
     async fn a_relay_pulls_our_scoops_in_order() {
         const MAGIC: u64 = 164;
