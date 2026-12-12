@@ -1796,6 +1796,14 @@ pub struct ScooperExecution {
     /// musashi, where the backlog matters more than the price.
     #[serde(default)]
     pub backlog_narrow_routing_at: Option<usize>,
+    /// With `backlog_narrow_routing_at` reached, put the orders of one pool
+    /// next to each other before a scoop fills: first the pools with the
+    /// fewest scoops in flight, then those with the most orders waiting. A
+    /// scoop then touches one or two pools, not five or six, and each pool
+    /// it leaves out frees its scripts' cost for more orders. Order inside a
+    /// pool is unchanged. For a test network such as musashi; off by default.
+    #[serde(default)]
+    pub backlog_group_by_pool: bool,
     /// Peer scooper base URLs to gossip accepted strategy intents to
     /// (e.g. "https://scooper-2.example.com"). Peers dedup by intent id, so
     /// forwarding loops terminate.

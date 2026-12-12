@@ -303,6 +303,7 @@ impl TestEnv {
             cost_per_pool_lovelace: 0,
             cost_per_step_lovelace: 0,
             backlog_narrow_routing_at: None,
+            backlog_group_by_pool: false,
             strategy_peers: Vec::new(),
             conversions: Vec::new(),
             butane: None,

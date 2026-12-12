@@ -1559,6 +1559,12 @@ impl Scooper {
         // no route.
         let mut skip_no_route_unchanged = 0u32;
         let edges_now = Arc::new(conversion_edges.clone());
+        if exec.backlog_group_by_pool
+            && exec.backlog_narrow_routing_at.is_some_and(|at| candidates.len() >= at)
+        {
+            let tracker = &self.v4_chain_tracker;
+            group_by_pool(&mut candidates, &pools_filtered, |ident| tracker.chain_depth(ident));
+        }
         'orders: for order in &candidates {
             if accum.order_count() >= self.v4_batch_limits.max_orders {
                 break;
@@ -3977,6 +3983,51 @@ impl Scooper {
 /// The JSON portion is the Ogmios error object with structure:
 ///   `{"code":...,"data":{"badInputs":["txhash#idx",...]}}`
 /// Whether the order's constraint list names the route module.
+/// Reorder `orders` so that the orders of one pool are next to each other.
+/// A swap belongs to the first pool that holds both of its assets; a
+/// deposit or withdrawal to the pool of its LP token; any other order to no
+/// pool. Groups go first by `depth` of their pool (no pool counts as 0),
+/// then by size, largest first. The sort is stable: inside a group, orders
+/// keep their order, which the route module requires.
+fn group_by_pool(
+    orders: &mut Vec<Arc<crate::sundaev4::SundaeV4Order>>,
+    pools: &BTreeMap<crate::sundaev3::Ident, Arc<crate::sundaev4::SundaeV4Pool>>,
+    depth: impl Fn(&crate::sundaev3::Ident) -> usize,
+) {
+    use crate::sundaev4::batch;
+    // Many orders, few pairs: look each pair's pool up once.
+    let mut by_pair = BTreeMap::new();
+    let keys: Vec<Option<crate::sundaev3::Ident>> = orders
+        .iter()
+        .map(|o| {
+            let pair = o.constraint.swap_offered().zip(o.constraint.swap_min_received());
+            match pair {
+                Some(((offer, _), (ask, _))) => by_pair
+                    .entry((offer.clone(), ask.clone()))
+                    .or_insert_with(|| batch::find_pool_for_simple_order(o, pools))
+                    .clone(),
+                None => batch::find_pool_for_deposit_order(o, pools)
+                    .or_else(|| batch::find_pool_for_withdraw_order(o, pools)),
+            }
+        })
+        .collect();
+    let mut sizes: BTreeMap<&Option<crate::sundaev3::Ident>, usize> = BTreeMap::new();
+    for key in &keys {
+        *sizes.entry(key).or_default() += 1;
+    }
+    let mut groups: Vec<_> = sizes.into_iter().collect();
+    groups.sort_by_key(|(key, size)| {
+        (key.as_ref().map(&depth).unwrap_or(0), std::cmp::Reverse(*size), (*key).clone())
+    });
+    let rank: BTreeMap<&Option<crate::sundaev3::Ident>, usize> =
+        groups.iter().enumerate().map(|(i, (key, _))| (*key, i)).collect();
+    let mut ranked: Vec<(usize, usize)> =
+        keys.iter().enumerate().map(|(i, key)| (rank[key], i)).collect();
+    ranked.sort();
+    let before = std::mem::take(orders);
+    orders.extend(ranked.into_iter().map(|(_, i)| before[i].clone()));
+}
+
 /// What the router saw of a swap's pair: the pools that hold what it
 /// offers or what it asks, each at its current UTxO, and the conversion
 /// edges. Every route starts at a pool or edge holding the offer and ends
@@ -4306,3 +4357,50 @@ mod pair_state_tests {
     }
 }
 
+#[cfg(test)]
+mod group_by_pool_tests {
+    use std::{collections::BTreeMap, sync::Arc};
+
+    use super::group_by_pool;
+    use crate::sundaev4::test_harness::{
+        TestEnv, ada, make_basic_swap_order, make_pool, token_a, token_b, token_e, token_f,
+    };
+
+    /// Orders of one pool end up next to each other, in their old order;
+    /// groups go by in-flight depth first, then by size; an order with no
+    /// pool forms its own group.
+    #[test]
+    fn groups_by_depth_then_size_and_keeps_order_inside_a_group() {
+        let env = TestEnv::from_blueprint_file("test/fixtures/preview-audited-blueprint.json");
+        let ab = make_pool(&env, 1, token_a(), 1_000_000, token_b(), 1_000_000);
+        let ae = make_pool(&env, 2, ada(), 1_000_000, token_e(), 1_000_000);
+        let ab_id = ab.pool_datum.identifier.clone();
+        let pools: BTreeMap<_, _> = [
+            (ab_id.clone(), ab),
+            (ae.pool_datum.identifier.clone(), ae),
+        ]
+        .into_iter()
+        .collect();
+        let orders = vec![
+            make_basic_swap_order(token_a(), 10, token_b(), 1, 1),
+            make_basic_swap_order(ada(), 10, token_e(), 1, 2),
+            make_basic_swap_order(token_a(), 10, token_b(), 1, 3),
+            make_basic_swap_order(ada(), 10, token_e(), 1, 4),
+            make_basic_swap_order(token_a(), 10, token_b(), 1, 5),
+            make_basic_swap_order(token_f(), 10, token_b(), 1, 6),
+        ];
+        let slots = |v: &Vec<Arc<crate::sundaev4::SundaeV4Order>>| {
+            v.iter().map(|o| o.slot).collect::<Vec<_>>()
+        };
+
+        // Nothing in flight: A/B (3 orders), ADA/E (2), no pool (1).
+        let mut idle = orders.clone();
+        group_by_pool(&mut idle, &pools, |_| 0);
+        assert_eq!(slots(&idle), vec![1, 3, 5, 2, 4, 6]);
+
+        // A scoop on A/B in flight: that pool goes last.
+        let mut busy = orders.clone();
+        group_by_pool(&mut busy, &pools, |id| usize::from(*id == ab_id));
+        assert_eq!(slots(&busy), vec![2, 4, 6, 1, 3, 5]);
+    }
+}

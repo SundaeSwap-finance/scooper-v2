@@ -96,6 +96,11 @@ impl ChainTracker {
             .and_then(|tx| tx.predicted_pool_for(pool_ident))
     }
 
+    /// How many of our scoops on this pool are in flight (0 if none).
+    pub fn chain_depth(&self, pool_ident: &Ident) -> usize {
+        self.chains.get(pool_ident).map(|chain| chain.len()).unwrap_or(0)
+    }
+
     /// Next chain index for a pool (0 if no chain exists). Used in tests.
     #[cfg(test)]
     pub fn next_chain_index(&self, pool_ident: &Ident) -> usize {
