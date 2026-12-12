@@ -302,6 +302,7 @@ impl TestEnv {
             pool_allowlists: Default::default(),
             cost_per_pool_lovelace: 0,
             cost_per_step_lovelace: 0,
+            backlog_narrow_routing_at: None,
             strategy_peers: Vec::new(),
             conversions: Vec::new(),
             butane: None,

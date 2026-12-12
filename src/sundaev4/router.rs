@@ -1927,6 +1927,45 @@ thread_local! {
     static LAST_PATHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The most pools `find_narrowest_route` caps a route to. Past it, the
+/// caller takes the best split.
+pub const NARROW_MAX_POOLS: usize = 3;
+
+/// Route `amount` through as few pools as `accept` takes: a cap of 1 pool
+/// and 1 split step, then 2, up to `NARROW_MAX_POOLS` and `limits`. Each
+/// capped route found goes to `accept` (which checks the order's floor and
+/// adds it); the first it takes ends the search. Returns the cap of that
+/// route, or `None` if `accept` took none.
+pub fn find_narrowest_route(
+    pools: &BTreeMap<Ident, Arc<SundaeV4Pool>>,
+    conversions: &[crate::sundaev4::conversions::ConversionEdge],
+    input_token: &AssetClass,
+    output_token: &AssetClass,
+    amount: &BigInt,
+    limits: RoutingLimits,
+    mut accept: impl FnMut(&BlendedRoute) -> bool,
+) -> Option<usize> {
+    let most = NARROW_MAX_POOLS.min(limits.max_pools).min(limits.max_steps);
+    for cap in 1..=most {
+        let capped = RoutingLimits {
+            max_pools: cap,
+            max_steps: cap,
+        };
+        if let Some(route) = find_blended_route(
+            pools,
+            conversions,
+            input_token,
+            output_token,
+            amount,
+            capped,
+        ) && accept(&route)
+        {
+            return Some(cap);
+        }
+    }
+    None
+}
+
 /// Take the route stats recorded since the last drain.
 pub fn drain_route_stats() -> Vec<RouteStat> {
     ROUTE_STATS.with(|v| std::mem::take(&mut *v.borrow_mut()))
@@ -2956,6 +2995,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Under a backlog the narrow search takes the fewest pools whose route
+    /// the caller accepts: one pool when that clears the floor, two when
+    /// only the split does, and none when nothing does.
+    #[test]
+    fn narrowest_route_takes_the_fewest_pools_the_caller_accepts() {
+        let night = token(9);
+        let (i1, p1) = make_pool(1, ada(), 1_000_000_000, night.clone(), 1_000_000_000);
+        let (i2, p2) = make_pool(2, ada(), 1_000_000_000, night.clone(), 1_000_000_000);
+        let pools: BTreeMap<Ident, Arc<SundaeV4Pool>> = [(i1, p1), (i2, p2)].into_iter().collect();
+        let amount = BigInt::from(100_000_000);
+        let pools_in = |route: &BlendedRoute| -> usize {
+            route.branches.iter().flat_map(|b| &b.hops).map(|h| h.splits.len()).sum()
+        };
+        let narrowest = |floor: i64| {
+            let mut taken = None;
+            let cap = find_narrowest_route(
+                &pools,
+                &[],
+                &ada(),
+                &night,
+                &amount,
+                RoutingLimits::unlimited(),
+                |route| {
+                    let ok = route.total_output >= BigInt::from(floor);
+                    if ok {
+                        taken = Some((pools_in(route), route.total_output.clone()));
+                    }
+                    ok
+                },
+            );
+            (cap, taken)
+        };
+
+        // One pool alone gives ~90.66M.
+        let (cap, taken) = narrowest(90_000_000);
+        assert_eq!(cap, Some(1));
+        assert_eq!(taken.as_ref().map(|t| t.0), Some(1));
+        // Only the split clears 93M (~95M): two pools.
+        let (cap, taken) = narrowest(93_000_000);
+        assert_eq!(cap, Some(2));
+        let (used, out) = taken.unwrap();
+        assert_eq!(used, 2);
+        assert!(out >= BigInt::from(93_000_000));
+        // Nothing clears 99M.
+        assert_eq!(narrowest(99_000_000).0, None);
     }
 
     /// The blend the single-path router can't express: two equal-depth

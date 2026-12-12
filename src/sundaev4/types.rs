@@ -1788,6 +1788,14 @@ pub struct ScooperExecution {
     /// (split entry across all hops). 0 = no limit.
     #[serde(default)]
     pub cost_per_step_lovelace: u64,
+    /// When this many orders or more wait, each swap goes through the
+    /// fewest pools that fill it (see `router::find_narrowest_route`), not
+    /// the split that gives the best price. A scoop runs a pool's script
+    /// for each pool it touches, so fewer pools an order fit more orders in
+    /// a scoop. Absent = always the best split. For a test network such as
+    /// musashi, where the backlog matters more than the price.
+    #[serde(default)]
+    pub backlog_narrow_routing_at: Option<usize>,
     /// Peer scooper base URLs to gossip accepted strategy intents to
     /// (e.g. "https://scooper-2.example.com"). Peers dedup by intent id, so
     /// forwarding loops terminate.

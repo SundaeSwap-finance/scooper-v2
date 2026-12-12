@@ -1517,6 +1517,8 @@ impl Scooper {
         // it", which are the operator's problem and the user's respectively.
         let mut skip_no_route_allowlisted = 0u32;
         let mut skip_route_failed = 0u32;
+        // Swaps routed narrow under a backlog, by how many pools: 1, 2, 3.
+        let mut narrow_routed = [0u32; router::NARROW_MAX_POOLS];
         let mut n_confirmed_added = 0u32;
         let mut n_provisional_added = 0u32;
 
@@ -1542,7 +1544,7 @@ impl Scooper {
                 );
             }
         }
-        for order in &candidates {
+        'orders: for order in &candidates {
             if accum.order_count() >= self.v4_batch_limits.max_orders {
                 break;
             }
@@ -1784,7 +1786,7 @@ impl Scooper {
                         }
                     }
                 }
-                _ => {
+                _ => 'swap: {
                     // Swap: route through the optimizer against the
                     // accumulator's *current* pool state, so prior orders'
                     // depletion is visible. The router then naturally splits
@@ -1799,10 +1801,10 @@ impl Scooper {
                             "{}",
                             crate::sundaev4::NO_MIN_RECEIVED
                         );
-                        continue;
+                        continue 'orders;
                     };
                     if offer_asset == ask_asset {
-                        continue;
+                        continue 'orders;
                     }
                     // Filtered after the overlay, never before — see
                     // `PoolAllowlists::retain_visible`.
@@ -1867,7 +1869,7 @@ impl Scooper {
                                 "order dispatch: unparseable route whitelist; order can never validate, skipping",
                             );
                             skip_no_route += 1;
-                            continue;
+                            continue 'orders;
                         }
                     };
                     let pool_view = if route_whitelist.is_empty() {
@@ -1888,6 +1890,36 @@ impl Scooper {
                         } else {
                             &conversion_edges
                         };
+                    // Under a large backlog, the fewest pools that fill the
+                    // order, so more orders fit in a scoop: see
+                    // `backlog_narrow_routing_at`. Route-module orders keep
+                    // their serial path below. If no narrow route clears the
+                    // order's floor, it takes the best split as usual.
+                    let narrow = !has_route_module
+                        && exec.backlog_narrow_routing_at.is_some_and(|at| candidates.len() >= at);
+                    if narrow
+                        && let Some(cap) =
+                            router::find_narrowest_route(
+                                &pool_view,
+                                conversion_edges,
+                                offer_asset,
+                                ask_asset,
+                                offer_amount,
+                                limits,
+                                |route| {
+                                    match route.as_single() {
+                                        Some(single) => candidate
+                                            .try_add_routed_order(order, single, &pool_view),
+                                        None => candidate
+                                            .try_add_blended_order(order, route, &pool_view),
+                                    }
+                                    .is_ok()
+                                },
+                            )
+                    {
+                        narrow_routed[cap - 1] += 1;
+                        break 'swap true;
+                    }
                     let Some(blend) = router::find_blended_route(
                         &pool_view,
                         conversion_edges,
@@ -1935,7 +1967,7 @@ impl Scooper {
                             skip_no_route_allowlisted += 1;
                         }
                         skip_no_route += 1;
-                        continue;
+                        continue 'orders;
                     };
                     // The deployed route module validates only a strictly
                     // serial chain: each hop's positive delta must negate the
@@ -1980,7 +2012,7 @@ impl Scooper {
                                         "order dispatch: swap, route-module order has no serial single-split path; skipping",
                                     );
                                     skip_no_route += 1;
-                                    continue;
+                                    continue 'orders;
                                 }
                             }
                         }
@@ -2076,6 +2108,13 @@ impl Scooper {
             }
             accum = candidate;
             checkpoints.push(accum.clone());
+        }
+        if narrow_routed.iter().any(|n| *n > 0) {
+            info!(
+                pending = candidates.len(),
+                ?narrow_routed,
+                "backlog: swaps routed through the fewest pools (count by 1, 2, 3 pools)",
+            );
         }
         if n_provisional_added > 0 {
             info!(
