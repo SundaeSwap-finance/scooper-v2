@@ -456,6 +456,15 @@ async fn serve_connection(
 ///                                   than the chain's state.
 ///   /metrics                        operational internals, scraped over the
 ///                                   tailnet. Nothing here needs it.
+/// The hash in `/performance/mempool/<64 hex digits>`, if `path` is that.
+fn mempool_tx_hash(path: &str) -> Option<pallas_crypto::hash::Hash<32>> {
+    let hex = path.strip_prefix("/performance/mempool/")?;
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    hex.parse().ok()
+}
+
 fn public_path_allowed(path: &str) -> bool {
     // Exact reads.
     if matches!(
@@ -472,6 +481,10 @@ fn public_path_allowed(path: &str) -> bool {
     }
     // One intent by id.
     if path.starts_with("/v4/strategy-intents/") {
+        return true;
+    }
+    // One mempool transaction by hash: 64 hex digits, nothing else.
+    if mempool_tx_hash(path).is_some() {
         return true;
     }
     // Per-protocol listings, and one pool by ident. Spelled out rather than
@@ -1172,6 +1185,10 @@ impl AdminServer {
             return self.strategy_intent_status(&id_hex).await;
         }
 
+        if let Some(hash) = mempool_tx_hash(&path) {
+            return self.serve_mempool_tx(&hash);
+        }
+
         match path.as_str() {
             "/dashboard" => self.serve_dashboard(),
             "/events" => self.serve_sse(),
@@ -1481,6 +1498,22 @@ impl AdminServer {
             .header("Connection", "keep-alive")
             .header("Access-Control-Allow-Origin", "*")
             .body(Either::Right(SseBody { rx }))
+            .unwrap()
+    }
+
+    /// GET /performance/mempool/<hash>: the transaction's CBOR while the
+    /// node's mempool holds it (as of the last snapshot), 404 otherwise.
+    /// See [`crate::performance::PerfHub::mempool_raw`].
+    fn serve_mempool_tx(&self, hash: &pallas_crypto::hash::Hash<32>) -> Response<ResponseBody> {
+        let raw = self.perf.as_ref().and_then(|perf| perf.mempool_raw(hash));
+        let Some(raw) = raw else {
+            return Self::error_response(hyper::StatusCode::NOT_FOUND, "not in the mempool");
+        };
+        Response::builder()
+            .header("Content-Type", "application/cbor")
+            .header("Cache-Control", "no-store")
+            .header("Access-Control-Allow-Origin", "*")
+            .body(Either::Left(Full::new(raw)))
             .unwrap()
     }
 
@@ -2507,6 +2540,24 @@ mod surface_tests {
             assert!(
                 !public_path_allowed(unlisted),
                 "{unlisted} must not be public"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mempool_transaction_is_public_by_its_hash_only() {
+        let hash = "ab".repeat(32);
+        assert!(public_path_allowed(&format!("/performance/mempool/{hash}")));
+        for refused in [
+            "/performance/mempool/".to_string(),
+            format!("/performance/mempool/{}", &hash[..62]),
+            format!("/performance/mempool/{hash}00"),
+            format!("/performance/mempool/{}zz", &hash[..62]),
+            format!("/performance/mempool/{hash}/x"),
+        ] {
+            assert!(
+                !public_path_allowed(&refused),
+                "{refused} must not be public"
             );
         }
     }

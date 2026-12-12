@@ -754,6 +754,8 @@ async fn watch_mempool(
         let mut current: BTreeSet<Vec<u8>> = BTreeSet::new();
         // Each transaction with its weight, for the performance feed.
         let mut weights: Vec<(pallas_crypto::hash::Hash<32>, u16)> = Vec::new();
+        // Each transaction's encoding, for the feed's lookup by hash.
+        let mut raws = std::collections::HashMap::new();
         while let Some((era, body)) = monitor.query_next_tx().await? {
             let raw: &[u8] = body.0.as_ref();
             let tx = match decode_mempool_tx(era, raw) {
@@ -767,6 +769,7 @@ async fn watch_mempool(
             current.insert(hash.clone());
             if perf.is_some() {
                 weights.push((tx.hash(), crate::performance::weight_of(&tx, raw.len())));
+                raws.insert(tx.hash(), hyper::body::Bytes::copy_from_slice(raw));
             }
             if in_mempool.contains(&hash) {
                 // Re-appeared after a brief absence: resume dispatchability.
@@ -886,6 +889,7 @@ async fn watch_mempool(
 
         if let Some(perf) = perf {
             perf.mempool_size(&weights);
+            perf.mempool_txs(raws);
         }
 
         // Anything we knew that the fresh snapshot no longer contains was

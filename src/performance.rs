@@ -583,6 +583,9 @@ impl State {
 /// of it for a new subscriber to draw the page at once.
 pub struct PerfHub {
     state: Mutex<State>,
+    /// Each transaction in the mempool's last snapshot, by hash, as the
+    /// node holds it: see [`PerfHub::mempool_raw`].
+    raw: Mutex<HashMap<Hash<32>, Bytes>>,
     batches: broadcast::Sender<Arc<str>>,
     limits: PerfEvent,
 }
@@ -596,6 +599,7 @@ impl PerfHub {
         let (batches, _) = broadcast::channel(CHANNEL_CAPACITY);
         Self {
             state: Mutex::new(State::default()),
+            raw: Mutex::new(HashMap::new()),
             batches,
             limits: PerfEvent::Limits {
                 body_bytes,
@@ -633,6 +637,19 @@ impl PerfHub {
                 at: now,
             }],
         );
+    }
+
+    /// The mempool's last snapshot holds `txs`, each with its encoding.
+    pub fn mempool_txs(&self, txs: HashMap<Hash<32>, Bytes>) {
+        *self.raw.lock().unwrap() = txs;
+    }
+
+    /// The encoding of a transaction in the mempool's last snapshot, as the
+    /// node holds it: the form a node or Dolos takes on submission. A wallet
+    /// that hands it to its own submission service can spend the
+    /// transaction's outputs before a block holds it (a faucet's send, say).
+    pub fn mempool_raw(&self, tx: &Hash<32>) -> Option<Bytes> {
+        self.raw.lock().unwrap().get(tx).cloned()
     }
 
     /// Send a batch, and keep its order events. Runs under the state lock,
@@ -1140,6 +1157,18 @@ mod tests {
     /// A musashi transaction (dcb91dd9…) in the block form an extension's
     /// key hashes: `[body, witnesses, null, true]`, as dolos serves it.
     const BLOCK_FORM: &str = "84a300d9010281825820a3c2216679b25de0faebf85ba11bab8cdade511dd08a32973927d6e104861864010182825839008bd0f0aaaf6adb1eee5ab2a6eafa3def226a6463d9a264f40edd5b97a82c54a071d3b583ef5b14bc4601a50f0626aded2a96d96b9e2453e91b000000012a05f20082583900c279a3fb3b4e62bbc78e288783b58045d4ae82a18867d8352d02775a121fd22e0b57ac206fefc763f8bfa0771919f5218b40691eea4514d0821b0000000125f15e90a1581cab11a591876ff106379597e9faf3c2f07d2d92194378ee2fa6403fffa14443484f431b00000001cb05e6bb021a00029a41a100d9010281825820ada7452fdc47bae69310c44022a0624b2b835c42a92d9eb0353adb5b363ad2d85840cd3948c2918e294a94760e4bd501aa34f2b897c22c43e2d9b81cb9a2e72a4ba76a9f3f86faa7134a8025752aea2726586f0c16e1bfb1ced0bd9b98037855e007f6f5";
+
+    #[test]
+    fn the_hub_serves_a_transaction_while_the_mempool_holds_it() {
+        let hub = PerfHub::new(90_112, 12_000_000);
+        assert_eq!(hub.mempool_raw(&hash(1)), None);
+        hub.mempool_txs(HashMap::from([(hash(1), Bytes::from_static(b"tx1"))]));
+        assert_eq!(hub.mempool_raw(&hash(1)).as_deref(), Some(&b"tx1"[..]));
+        // The next snapshot no longer holds it.
+        hub.mempool_txs(HashMap::from([(hash(2), Bytes::from_static(b"tx2"))]));
+        assert_eq!(hub.mempool_raw(&hash(1)), None);
+        assert_eq!(hub.mempool_raw(&hash(2)).as_deref(), Some(&b"tx2"[..]));
+    }
 
     #[test]
     fn a_mempool_transaction_is_keyed_by_its_block_form() {
