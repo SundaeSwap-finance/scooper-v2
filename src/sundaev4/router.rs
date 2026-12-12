@@ -3044,6 +3044,38 @@ mod tests {
         assert_eq!(narrowest(99_000_000).0, None);
     }
 
+    /// A pair with no shared pool still routes narrowly: through two
+    /// pools, one per hop, by way of ADA.
+    #[test]
+    fn narrowest_route_takes_two_hops_when_no_pool_holds_the_pair() {
+        let night = token(9);
+        let day = token(8);
+        let (i1, p1) = make_pool(1, ada(), 1_000_000_000, night.clone(), 1_000_000_000);
+        let (i2, p2) = make_pool(2, ada(), 1_000_000_000, day.clone(), 1_000_000_000);
+        let pools: BTreeMap<Ident, Arc<SundaeV4Pool>> = [(i1, p1), (i2, p2)].into_iter().collect();
+        let mut hops = None;
+        let cap = find_narrowest_route(
+            &pools,
+            &[],
+            &night,
+            &day,
+            &BigInt::from(100_000_000),
+            RoutingLimits::unlimited(),
+            |route| {
+                hops = Some(
+                    route
+                        .branches
+                        .iter()
+                        .map(|b| b.hops.iter().map(|h| h.splits.len()).collect::<Vec<_>>())
+                        .collect::<Vec<_>>(),
+                );
+                route.total_output >= BigInt::from(1)
+            },
+        );
+        assert_eq!(cap, Some(2));
+        assert_eq!(hops, Some(vec![vec![1, 1]]));
+    }
+
     /// The blend the single-path router can't express: two equal-depth
     /// disjoint routes tie at ~90.66M each all-in; splitting ~50/50 yields
     /// ~94.97M. find_blended_route must find it.
