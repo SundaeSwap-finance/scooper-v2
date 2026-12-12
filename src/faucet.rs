@@ -40,8 +40,9 @@ pub struct FaucetConfig {
     /// The file that keeps the claims. One JSON object per line.
     pub claims_file: PathBuf,
     /// Clients (as [`client_key`] names them) that may claim for any number
-    /// of addresses: a tester's own network, say. Each address still claims
-    /// once.
+    /// of addresses: a tester's own network, say. An entry that ends in `.`
+    /// or `:` is a prefix (`172.56.`), for a phone whose carrier changes its
+    /// address. Each address still claims once.
     #[serde(default)]
     pub exempt_clients: Vec<String>,
 }
@@ -71,7 +72,7 @@ pub struct Faucet {
     url: String,
     api_key: String,
     claims_file: PathBuf,
-    exempt_clients: HashSet<String>,
+    exempt_clients: Vec<String>,
     claims: Mutex<Claims>,
 }
 
@@ -134,7 +135,7 @@ impl Faucet {
             url: config.url.clone(),
             api_key,
             claims_file: config.claims_file.clone(),
-            exempt_clients: config.exempt_clients.iter().cloned().collect(),
+            exempt_clients: config.exempt_clients.clone(),
             claims: Mutex::new(claims),
         })
     }
@@ -184,7 +185,11 @@ impl Faucet {
         if claims.addresses.contains(address) {
             return Err("This address already received test ADA.");
         }
-        let exempt = self.exempt_clients.contains(client);
+        let exempt = self.exempt_clients.iter().any(|entry| {
+            entry == client
+                || ((entry.ends_with('.') || entry.ends_with(':'))
+                    && client.starts_with(entry.as_str()))
+        });
         if !exempt && claims.clients.contains(client) {
             return Err("Your network already received test ADA.");
         }
@@ -481,6 +486,24 @@ mod tests {
             faucet.claim(&body(&c), "198.51.100.8").await.status,
             StatusCode::OK
         );
+        let prefixed = faucet_exempting(
+            fake_upstream(
+                200,
+                r#"{"txid":"cd","txin":"cd#0","amount":{"lovelace":1}}"#,
+            )
+            .await
+            .0,
+            scratch_file("exempt-prefix"),
+            &["172.56."],
+        );
+        for (n, ip) in [
+            (5, "172.56.160.139"),
+            (6, "172.56.167.188"),
+            (7, "172.56.160.139"),
+        ] {
+            let reply = prefixed.claim(&body(&address(Network::Testnet, n)), ip).await;
+            assert_eq!(reply.status, StatusCode::OK, "{ip} is under the prefix");
+        }
         let d = address(Network::Testnet, 4);
         assert_eq!(
             faucet.claim(&body(&d), "198.51.100.8").await.status,
