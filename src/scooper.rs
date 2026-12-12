@@ -100,6 +100,11 @@ pub struct Scooper {
     /// (socket path, network magic) for local-node submission of scoops
     /// that chain on provisional parents.
     v4_node_submit: Option<(String, u64)>,
+    /// Our own mempool when peer submission is on: a scoop goes in it and
+    /// the batch cycle goes on, without waiting for the local node.
+    v4_own_mempool: Option<Arc<crate::peer_submit::OwnMempool>>,
+    /// Scoops the local node rejected after they went in our own mempool.
+    v4_local_rejects: Option<tokio::sync::mpsc::UnboundedReceiver<crate::peer_submit::LocalReject>>,
     /// (tx hash, consecutive node-reject count) — a tx rejected repeatedly
     /// is structurally stuck, not transiently contested.
     last_node_reject: Option<(String, u32)>,
@@ -210,6 +215,10 @@ impl Scooper {
         v4_intents: Option<crate::sundaev4::intents::IntentServiceHandle>,
         v4_provisional: Option<crate::mempool::SharedProvisional>,
         v4_node_submit: Option<(String, u64)>,
+        v4_own_mempool: Option<Arc<crate::peer_submit::OwnMempool>>,
+        v4_local_rejects: Option<
+            tokio::sync::mpsc::UnboundedReceiver<crate::peer_submit::LocalReject>,
+        >,
     ) -> Result<Self> {
         if let Some(dir) = &trace_directory {
             fs::create_dir_all(dir)?;
@@ -255,6 +264,8 @@ impl Scooper {
             quarantine: BTreeMap::new(),
             v4_provisional,
             v4_node_submit,
+            v4_own_mempool,
+            v4_local_rejects,
             last_node_reject: None,
             pool_reject_streak: BTreeMap::new(),
             reported_stale_pools: BTreeSet::new(),
@@ -410,6 +421,8 @@ impl Scooper {
                 self.v4_chain_tracker.expire_stale(now_slot);
                 self.prune_expired_quarantine(now_slot);
             }
+            self.handle_local_rejects().await;
+            self.sync_own_mempool();
             self.sync_in_flight_metrics();
             self.sync_quarantine_metrics();
 
@@ -788,6 +801,101 @@ impl Scooper {
     /// try adding the order, build+evaluate, check limits. If within limits,
     /// accept the candidate; if over limits, submit the previous state.
     /// Sync the metrics in-flight snapshot from the chain tracker.
+    /// Drop from our own mempool every scoop that is no longer in flight:
+    /// on chain, discarded, or expired.
+    fn sync_own_mempool(&self) {
+        let Some(pool) = &self.v4_own_mempool else {
+            return;
+        };
+        let in_flight = self.v4_chain_tracker.in_flight_tx_hashes();
+        let removed =
+            pool.retain(|h| in_flight.contains(&pallas_crypto::hash::Hash::<32>::from(*h)));
+        if removed > 0 {
+            debug!(
+                removed,
+                left = pool.len(),
+                "own mempool: dropped scoops no longer in flight"
+            );
+        }
+    }
+
+    /// Act on the local node's rejects of scoops from our own mempool, as a
+    /// reject at submit time is acted on, in a shorter form:
+    /// 1. A scoop no longer in flight (on chain, or discarded) is ignored.
+    /// 2. The scoop's chain is discarded, and its bytes kept for diagnosis.
+    /// 3. The orders whose tx id the reason names are quarantined for a
+    ///    while; if it names none, all the scoop's orders are. Without this
+    ///    an order that makes every scoop fail would be rebuilt and offered
+    ///    to the peers each cycle.
+    async fn handle_local_rejects(&mut self) {
+        let Some(rx) = &mut self.v4_local_rejects else {
+            return;
+        };
+        let mut rejects = vec![];
+        while let Ok(r) = rx.try_recv() {
+            rejects.push(r);
+        }
+        if rejects.is_empty() {
+            return;
+        }
+        let until_slot = match self.current_tip_slot().await {
+            Some(tip) => self.now_slot(tip) + TEMP_QUARANTINE_SLOTS,
+            None => 0,
+        };
+        let mut changed = false;
+        for r in rejects {
+            let hash = pallas_crypto::hash::Hash::<32>::from(r.hash);
+            let Some(orders) = self.v4_chain_tracker.consumed_orders_of(&hash) else {
+                debug!(tx_hash = %hash, "local node rejected a scoop no longer in flight");
+                continue;
+            };
+            changed = true;
+            self.metrics.node_rejects.fetch_add(1, Ordering::Relaxed);
+            self.metrics.record_batch_failure(crate::metrics::BatchFailureReason::RaceLost);
+            if let Some(pool) = &self.v4_own_mempool
+                && let Some(cbor) = pool.body(&r.hash)
+            {
+                let base = format!("{REJECT_DUMP_PREFIX}{hash}");
+                let _ = std::fs::write(format!("{base}.cbor"), cbor.as_slice());
+                let _ = std::fs::write(format!("{base}.reason.hex"), &r.reason);
+                prune_reject_dumps();
+            }
+            let pools = self.v4_chain_tracker.discard_by_tx_hash(&hash);
+            let named: Vec<&TransactionInput> = orders
+                .iter()
+                .filter(|i| r.reason.contains(&hex::encode(i.0.transaction_id.as_ref())))
+                .collect();
+            let quarantined: Vec<&TransactionInput> = if named.is_empty() {
+                orders.iter().collect()
+            } else {
+                named
+            };
+            if until_slot > 0 {
+                for input in &quarantined {
+                    self.quarantine.insert(
+                        (*input).clone(),
+                        Quarantine::Temporary {
+                            reason: "local node reject".into(),
+                            until_slot,
+                        },
+                    );
+                }
+            }
+            warn!(
+                tx_hash = %hash,
+                pools,
+                n_quarantined = quarantined.len(),
+                reason_hex = %r.reason,
+                "local node rejected a scoop from our own mempool; discarded its chain",
+            );
+        }
+        if changed {
+            self.sync_in_flight_metrics();
+            self.sync_quarantine_metrics();
+            self.sync_own_mempool();
+        }
+    }
+
     fn sync_in_flight_metrics(&self) {
         let pools = self.v4_chain_tracker.in_flight_pools();
         let orders = self.v4_chain_tracker.in_flight_order_inputs();
@@ -3177,8 +3285,27 @@ impl Scooper {
         // parents the external endpoint may not see yet.
         let is_chained = !tx_provisional_parents.is_empty() || funding_is_predicted;
         let submit_start = std::time::Instant::now();
-        let submit_result: anyhow::Result<String> = match &self.v4_node_submit {
-            Some((socket, magic)) => {
+        let submit_result: anyhow::Result<String> = match (
+            &self.v4_own_mempool,
+            &self.v4_node_submit,
+        ) {
+            (Some(pool), node) => {
+                // Peers pull it from our own mempool; a separate task gives
+                // it to the local node in order and reports a reject later.
+                pool.offer(*final_tx.tx_hash, final_tx.cbor.clone());
+                if node.is_none() {
+                    let url = exec.submit_url.clone();
+                    let cbor = final_tx.cbor.clone();
+                    let hash = final_tx.tx_hash_hex.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = crate::sundaev4::submit::submit_tx(&url, &cbor).await {
+                            warn!(tx_hash = %hash, error = %e, "submit_url submit failed; peers may still have it");
+                        }
+                    });
+                }
+                Ok(final_tx.tx_hash_hex.clone())
+            }
+            (None, Some((socket, magic))) => {
                 if is_chained {
                     info!(
                         tx_hash = %final_tx.tx_hash_hex,
@@ -3197,14 +3324,16 @@ impl Scooper {
                     Err(e) => Err(e.into()),
                 }
             }
-            None if is_chained => {
+            (None, None) if is_chained => {
                 // Shouldn't happen (provisional candidates and predicted
                 // funding only exist when the monitor is configured), but
                 // degrade to the external endpoint rather than dropping the tx.
                 warn!("chained tx with no node submit path configured");
                 crate::sundaev4::submit::submit_tx(&exec.submit_url, &final_tx.cbor).await
             }
-            None => crate::sundaev4::submit::submit_tx(&exec.submit_url, &final_tx.cbor).await,
+            (None, None) => {
+                crate::sundaev4::submit::submit_tx(&exec.submit_url, &final_tx.cbor).await
+            }
         };
         self.metrics.submit_latency.observe(submit_start.elapsed().as_secs_f64());
         match submit_result {

@@ -2885,6 +2885,7 @@ mod load_tests {
             starting_point: Point::Origin,
             execution: None,
             mempool: None,
+            peer_submit: None,
             blueprint: None,
             network: Default::default(),
         }
@@ -3037,6 +3038,7 @@ mod boundary_block_replay_tests {
             starting_point: Point::Origin,
             execution: Some(env.exec.clone()),
             mempool: None,
+            peer_submit: None,
             blueprint: None,
             network: Default::default(),
         }

@@ -2140,6 +2140,10 @@ pub struct SundaeV4Protocol {
     /// Local-node mempool monitor (N2C LocalTxMonitor). Absent = disabled.
     #[serde(default)]
     pub mempool: Option<crate::mempool::MempoolMonitorConfig>,
+    /// Submission of our scoops straight to upstream peers over
+    /// node-to-node TxSubmission2. Absent = disabled.
+    #[serde(default)]
+    pub peer_submit: Option<crate::peer_submit::PeerSubmitConfig>,
     /// Optional blueprint for deriving scripts. Retained for serde round-trip.
     #[serde(default)]
     #[allow(dead_code)]

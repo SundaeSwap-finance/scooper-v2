@@ -191,6 +191,16 @@ impl ChainTracker {
         }
     }
 
+    /// The order inputs an in-flight tx consumes; None if the tx is not in
+    /// flight.
+    pub fn consumed_orders_of(&self, tx_hash: &Hash<32>) -> Option<Vec<TransactionInput>> {
+        self.chains
+            .values()
+            .flatten()
+            .find(|tx| &tx.tx_hash == tx_hash)
+            .map(|tx| tx.consumed_orders.iter().map(|o| o.input.clone()).collect())
+    }
+
     /// Hashes of all in-flight txs — used to tell our own mempool txs apart
     /// from foreign ones.
     pub fn in_flight_tx_hashes(&self) -> BTreeSet<Hash<32>> {

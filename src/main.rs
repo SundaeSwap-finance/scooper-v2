@@ -32,6 +32,7 @@ mod instrumentation;
 mod mempool;
 mod metrics;
 mod multisig;
+mod peer_submit;
 mod persistence;
 mod scooper;
 mod server;
@@ -252,6 +253,31 @@ async fn run() -> Result<()> {
         .as_ref()
         .filter(|(_, _, p)| p.is_some())
         .map(|(cfg, _, _)| (cfg.socket_path.clone(), cfg.network_magic));
+    // Our own mempool: scoops go straight to upstream peers over
+    // TxSubmission2, and to the local node in order from a separate task.
+    let peer_submit_cfg = protocol.v4.as_ref().and_then(|v4| v4.peer_submit.clone());
+    let own_mempool =
+        peer_submit_cfg.as_ref().map(|_| std::sync::Arc::new(peer_submit::OwnMempool::new()));
+    let mut local_rejects = None;
+    if let (Some(cfg), Some(pool)) = (peer_submit_cfg, &own_mempool) {
+        tracing::info!(peers = ?cfg.peers, "peer submission on: scoops go to peers from our own mempool");
+        tokio::spawn(peer_submit::run_peers(
+            cfg,
+            pool.clone(),
+            shutdown.child_token(),
+        ));
+        if let Some((socket, magic)) = &scooper_node_submit {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            local_rejects = Some(rx);
+            tokio::spawn(peer_submit::run_local_submit(
+                socket.clone(),
+                *magic,
+                pool.clone(),
+                tx,
+                shutdown.child_token(),
+            ));
+        }
+    }
     let manager_handle = tokio::spawn(manager_loop(
         v3_state.clone(),
         v4_state.clone(),
@@ -276,6 +302,9 @@ async fn run() -> Result<()> {
         .unwrap_or_default();
     let paused = Arc::new(AtomicBool::new(false));
     let metrics = Arc::new(metrics::Metrics::new());
+    if let Some(pool) = &own_mempool {
+        let _ = metrics.own_mempool.set(pool.clone());
+    }
     // Mempool monitor (phase 1: observation only): mirrors the local node's
     // mempool and measures how far pre-block we see relevant txs. Config
     // absent → not spawned.
@@ -311,6 +340,8 @@ async fn run() -> Result<()> {
                 intents.clone(),
                 scooper_provisional,
                 scooper_node_submit,
+                own_mempool,
+                local_rejects,
             )?
             .run(shutdown.child_token()),
         )

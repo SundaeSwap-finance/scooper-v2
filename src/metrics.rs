@@ -211,6 +211,9 @@ pub struct Metrics {
     pub mempool_last_snapshot_unix: AtomicU64,
     /// Local-node tx rejections (authoritative ledger/mempool conflicts).
     pub node_rejects: AtomicU64,
+    /// Our own mempool when peer submission is on; see
+    /// [`crate::peer_submit`].
+    pub own_mempool: std::sync::OnceLock<Arc<crate::peer_submit::OwnMempool>>,
     ops_snapshot: std::sync::Mutex<OpsSnapshot>,
     failures: std::sync::Mutex<std::collections::VecDeque<FailureRecord>>,
     /// Process start instant — used to compute `scooper_uptime_seconds`
@@ -342,6 +345,7 @@ impl Metrics {
             mempool_connected: AtomicU64::new(0),
             mempool_last_snapshot_unix: AtomicU64::new(0),
             node_rejects: AtomicU64::new(0),
+            own_mempool: std::sync::OnceLock::new(),
             ops_snapshot: std::sync::Mutex::new(OpsSnapshot::default()),
             failures: std::sync::Mutex::new(std::collections::VecDeque::new()),
             start_instant: Instant::now(),
@@ -930,6 +934,9 @@ pub async fn render_metrics(
         "Local-node tx rejections (state conflicts)",
         metrics.node_rejects.load(Ordering::Relaxed),
     );
+    if let Some(pool) = metrics.own_mempool.get() {
+        crate::peer_submit::render_metrics(&mut out, pool);
+    }
 
     // Mempool monitor (phase 1). All zero when the monitor is disabled.
     write_counter(

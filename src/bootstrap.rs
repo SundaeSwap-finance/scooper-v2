@@ -3579,6 +3579,7 @@ mod migrated_pool_bootstrap_tests {
             starting_point: acropolis_common::Point::Origin,
             execution: Some(env.exec.clone()),
             mempool: None,
+            peer_submit: None,
             blueprint: None,
             network: Default::default(),
         }
