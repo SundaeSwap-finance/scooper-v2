@@ -468,8 +468,18 @@ impl Scooper {
 
             // 4. If nothing to do, block on next event
             if !did_work {
+                // A peer that takes a scoop from a full own mempool makes room
+                // for the next build: look again at once, not at the next
+                // chain event.
+                let awaiting_room = self.v4_own_mempool.clone().filter(|p| !p.has_room());
                 let (slot, events) = select! {
                     _ = shutdown.cancelled() => { break; }
+                    _ = async {
+                        match &awaiting_room {
+                            Some(pool) => pool.room().await,
+                            None => std::future::pending().await,
+                        }
+                    } => { continue; }
                     res = self.event_rx.recv() => {
                         match res {
                             Ok(batch) => batch,
@@ -927,6 +937,19 @@ impl Scooper {
                 return false;
             }
         };
+
+        // Pull, not push: with our own mempool, build only while fewer than
+        // `ready` scoops wait for a peer to take them. A peer takes one when
+        // its mempool has room. The main loop wakes when that happens.
+        if let Some(pool) = &self.v4_own_mempool
+            && !pool.has_room()
+        {
+            trace!(
+                waiting = pool.waiting(),
+                "own mempool: enough scoops ready; not building"
+            );
+            return false;
+        }
 
         // Ensure language views are computed
         if self.v4_language_views.is_none() {
@@ -3305,8 +3328,12 @@ impl Scooper {
                     let url = exec.submit_url.clone();
                     let cbor = final_tx.cbor.clone();
                     let hash = final_tx.tx_hash_hex.clone();
+                    let raw_hash = *final_tx.tx_hash;
+                    let pool = pool.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = crate::sundaev4::submit::submit_tx(&url, &cbor).await {
+                        let result = crate::sundaev4::submit::submit_tx(&url, &cbor).await;
+                        pool.mark_taken(&raw_hash);
+                        if let Err(e) = result {
                             warn!(tx_hash = %hash, error = %e, "submit_url submit failed; peers may still have it");
                         }
                     });

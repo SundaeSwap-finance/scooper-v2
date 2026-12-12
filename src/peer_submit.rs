@@ -52,7 +52,21 @@ pub struct PeerSubmitConfig {
     /// Seconds between DNS lookups of `peers`, to follow address changes.
     #[serde(default = "default_resolve_secs")]
     pub resolve_secs: u64,
+    /// Scoops to keep ready that no peer (and not the local node) has taken.
+    /// The scooper builds no new scoop while this many wait. A peer takes a
+    /// scoop when its mempool has room, so the scooper stays this many
+    /// scoops ahead of what the peers can hold, and no further.
+    #[serde(default = "default_ready")]
+    pub ready: usize,
 }
+
+fn default_ready() -> usize {
+    DEFAULT_READY
+}
+
+/// Default for [`PeerSubmitConfig::ready`]. A cardano-node peer requests at
+/// most a few tx ids at a time on each connection.
+pub const DEFAULT_READY: usize = 32;
 
 fn default_era() -> u16 {
     6
@@ -73,6 +87,9 @@ struct Entry {
     offered_at: Instant,
     /// When a peer first pulled the body; None until then.
     first_pull: Option<Instant>,
+    /// A peer pulled the scoop, or the local node or `submit-url` gave an
+    /// answer for it.
+    taken: bool,
 }
 
 #[derive(Default)]
@@ -113,6 +130,11 @@ pub struct OwnMempool {
     inner: Mutex<Inner>,
     /// Bumped on every change, so a waiting task can look again.
     changed: watch::Sender<u64>,
+    /// See [`PeerSubmitConfig::ready`].
+    ready: usize,
+    /// Signalled when a scoop is taken or removed, so the scooper can build
+    /// the next one.
+    room: tokio::sync::Notify,
     pub metrics: PeerSubmitMetrics,
 }
 
@@ -126,16 +148,47 @@ pub struct Offer {
 
 impl Default for OwnMempool {
     fn default() -> Self {
-        Self::new()
+        Self::new(DEFAULT_READY)
     }
 }
 
 impl OwnMempool {
-    pub fn new() -> Self {
+    pub fn new(ready: usize) -> Self {
         Self {
             inner: Mutex::new(Inner::default()),
             changed: watch::channel(0).0,
+            ready: ready.max(1),
+            room: tokio::sync::Notify::new(),
             metrics: PeerSubmitMetrics::default(),
+        }
+    }
+
+    /// Scoops in the queue that nothing has taken yet.
+    pub fn waiting(&self) -> usize {
+        let inner = self.inner.lock().expect("own mempool lock");
+        inner.entries.iter().filter(|e| !e.taken).count()
+    }
+
+    /// Whether the scooper should build another scoop: fewer than `ready`
+    /// scoops wait to be taken.
+    pub fn has_room(&self) -> bool {
+        self.waiting() < self.ready
+    }
+
+    /// Wait until a scoop is taken or removed. A signal that came while
+    /// nothing waited is kept for the next call.
+    pub async fn room(&self) {
+        self.room.notified().await
+    }
+
+    /// Mark a scoop as taken: the local node or `submit-url` answered for it.
+    pub fn mark_taken(&self, hash: &TxHash) {
+        let mut inner = self.inner.lock().expect("own mempool lock");
+        if let Some(entry) = inner.entries.iter_mut().find(|e| &e.hash == hash)
+            && !entry.taken
+        {
+            entry.taken = true;
+            self.room.notify_one();
         }
     }
 
@@ -159,6 +212,7 @@ impl OwnMempool {
                 cbor: Arc::new(cbor),
                 offered_at: Instant::now(),
                 first_pull: None,
+                taken: false,
             });
         }
         self.metrics.offered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -176,6 +230,7 @@ impl OwnMempool {
         };
         if removed > 0 {
             self.bump();
+            self.room.notify_one();
         }
         removed
     }
@@ -207,6 +262,10 @@ impl OwnMempool {
         let entry = inner.entries.iter_mut().find(|e| &e.hash == hash)?;
         use std::sync::atomic::Ordering::Relaxed;
         self.metrics.bodies_pulled.fetch_add(1, Relaxed);
+        if !entry.taken {
+            entry.taken = true;
+            self.room.notify_one();
+        }
         if entry.first_pull.is_none() {
             let now = Instant::now();
             entry.first_pull = Some(now);
@@ -532,9 +591,11 @@ pub async fn run_local_submit(
             match result {
                 Some(Ok(())) => {
                     pool.metrics.local_accepted.fetch_add(1, Relaxed);
+                    pool.mark_taken(&offer.hash);
                     break;
                 }
                 Some(Err(NodeSubmitError::Rejected(reason))) => {
+                    pool.mark_taken(&offer.hash);
                     if is_already_held(&reason) {
                         pool.metrics.local_already_held.fetch_add(1, Relaxed);
                     } else {
@@ -581,6 +642,12 @@ pub fn render_metrics(out: &mut String, pool: &OwnMempool) {
         "gauge",
         "Scoops in our own mempool",
         pool.len() as u64,
+    );
+    put(
+        "scooper_peer_submit_waiting",
+        "gauge",
+        "Scoops in our own mempool that no peer or node has taken",
+        pool.waiting() as u64,
     );
     put(
         "scooper_peer_submit_connected",
@@ -661,7 +728,7 @@ mod tests {
 
     #[test]
     fn window_announces_each_entry_once_in_order() {
-        let pool = OwnMempool::new();
+        let pool = OwnMempool::default();
         pool.offer(h(1), vec![0; 10]);
         pool.offer(h(2), vec![0; 20]);
         pool.offer(h(3), vec![0; 30]);
@@ -703,9 +770,37 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn the_scooper_builds_only_while_too_few_scoops_wait() {
+        let pool = OwnMempool::new(2);
+        pool.offer([1; 32], vec![1]);
+        assert!(pool.has_room());
+        pool.offer([2; 32], vec![2]);
+        assert!(!pool.has_room(), "two scoops wait: the buffer is full");
+
+        // A peer pulls one: room, and a signal for the waiting scooper.
+        pool.pull(&[1; 32]).unwrap();
+        assert_eq!(pool.waiting(), 1);
+        assert!(pool.has_room());
+        tokio::time::timeout(Duration::from_secs(1), pool.room()).await.unwrap();
+
+        // A second pull of the same scoop gives no more room.
+        pool.pull(&[1; 32]).unwrap();
+        assert_eq!(pool.waiting(), 1);
+
+        // The local node answers for the other.
+        pool.offer([3; 32], vec![3]);
+        pool.mark_taken(&[2; 32]);
+        assert_eq!(pool.waiting(), 1);
+
+        // A scoop removed from the queue (on chain or discarded) waits no more.
+        pool.retain(|h| h != &[3; 32]);
+        assert_eq!(pool.waiting(), 0);
+    }
+
     #[test]
     fn offer_ignores_a_hash_already_queued() {
-        let pool = OwnMempool::new();
+        let pool = OwnMempool::default();
         pool.offer(h(1), vec![1]);
         pool.offer(h(1), vec![1]);
         assert_eq!(pool.len(), 1);
@@ -719,7 +814,7 @@ mod tests {
     #[tokio::test]
     async fn a_relay_pulls_our_scoops_in_order() {
         const MAGIC: u64 = 164;
-        let pool = Arc::new(OwnMempool::new());
+        let pool = Arc::new(OwnMempool::default());
         pool.offer(h(1), vec![0xa1; 100]);
         pool.offer(h(2), vec![0xa2; 200]);
 

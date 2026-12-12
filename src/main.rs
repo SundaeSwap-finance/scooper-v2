@@ -256,8 +256,9 @@ async fn run() -> Result<()> {
     // Our own mempool: scoops go straight to upstream peers over
     // TxSubmission2, and to the local node in order from a separate task.
     let peer_submit_cfg = protocol.v4.as_ref().and_then(|v4| v4.peer_submit.clone());
-    let own_mempool =
-        peer_submit_cfg.as_ref().map(|_| std::sync::Arc::new(peer_submit::OwnMempool::new()));
+    let own_mempool = peer_submit_cfg
+        .as_ref()
+        .map(|cfg| std::sync::Arc::new(peer_submit::OwnMempool::new(cfg.ready)));
     let mut local_rejects = None;
     if let (Some(cfg), Some(pool)) = (peer_submit_cfg, &own_mempool) {
         tracing::info!(peers = ?cfg.peers, "peer submission on: scoops go to peers from our own mempool");
