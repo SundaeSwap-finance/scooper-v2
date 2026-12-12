@@ -2718,6 +2718,7 @@ mod listener_tests {
                 url: "http://127.0.0.1:9/".into(),
                 api_key_file,
                 claims_file,
+                exempt_clients: vec![],
             })
             .unwrap(),
         ));

@@ -39,6 +39,11 @@ pub struct FaucetConfig {
     pub api_key_file: PathBuf,
     /// The file that keeps the claims. One JSON object per line.
     pub claims_file: PathBuf,
+    /// Clients (as [`client_key`] names them) that may claim for any number
+    /// of addresses: a tester's own network, say. Each address still claims
+    /// once.
+    #[serde(default)]
+    pub exempt_clients: Vec<String>,
 }
 
 /// How long the faucet API may take to answer.
@@ -66,6 +71,7 @@ pub struct Faucet {
     url: String,
     api_key: String,
     claims_file: PathBuf,
+    exempt_clients: HashSet<String>,
     claims: Mutex<Claims>,
 }
 
@@ -128,6 +134,7 @@ impl Faucet {
             url: config.url.clone(),
             api_key,
             claims_file: config.claims_file.clone(),
+            exempt_clients: config.exempt_clients.iter().cloned().collect(),
             claims: Mutex::new(claims),
         })
     }
@@ -177,11 +184,14 @@ impl Faucet {
         if claims.addresses.contains(address) {
             return Err("This address already received test ADA.");
         }
-        if claims.clients.contains(client) {
+        let exempt = self.exempt_clients.contains(client);
+        if !exempt && claims.clients.contains(client) {
             return Err("Your network already received test ADA.");
         }
         claims.addresses.insert(address.to_string());
-        claims.clients.insert(client.to_string());
+        if !exempt {
+            claims.clients.insert(client.to_string());
+        }
         Ok(())
     }
 
@@ -395,12 +405,17 @@ mod tests {
     }
 
     fn faucet(url: String, file: PathBuf) -> Faucet {
+        faucet_exempting(url, file, &[])
+    }
+
+    fn faucet_exempting(url: String, file: PathBuf, exempt: &[&str]) -> Faucet {
         let api_key_file = file.with_extension("key");
         std::fs::write(&api_key_file, "secret\n").unwrap();
         Faucet::new(&FaucetConfig {
             url,
             api_key_file,
             claims_file: file,
+            exempt_clients: exempt.iter().map(|c| c.to_string()).collect(),
         })
         .unwrap()
     }
@@ -440,6 +455,39 @@ mod tests {
         );
         assert_eq!(test_address(&address(Network::Mainnet, 1)), None);
         assert_eq!(test_address("hello"), None);
+    }
+
+    #[tokio::test]
+    async fn an_exempt_client_claims_for_many_addresses_but_each_once() {
+        let (url, _requests) = fake_upstream(
+            200,
+            r#"{"txid":"ab","txin":"ab#0","amount":{"lovelace":50000000}}"#,
+        )
+        .await;
+        let file = scratch_file("exempt");
+        let tester = "198.51.100.7";
+        let faucet = faucet_exempting(url, file.clone(), &[tester]);
+        let (a, b) = (address(Network::Testnet, 1), address(Network::Testnet, 2));
+
+        assert_eq!(faucet.claim(&body(&a), tester).await.status, StatusCode::OK);
+        assert_eq!(faucet.claim(&body(&b), tester).await.status, StatusCode::OK);
+        assert_eq!(
+            faucet.claim(&body(&a), tester).await.status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "an address still claims once"
+        );
+        let c = address(Network::Testnet, 3);
+        assert_eq!(
+            faucet.claim(&body(&c), "198.51.100.8").await.status,
+            StatusCode::OK
+        );
+        let d = address(Network::Testnet, 4);
+        assert_eq!(
+            faucet.claim(&body(&d), "198.51.100.8").await.status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "other clients keep the limit"
+        );
+        let _ = std::fs::remove_file(file);
     }
 
     #[tokio::test]
