@@ -103,6 +103,9 @@ pub struct PeerSubmitMetrics {
     /// Scoops the local node accepted, and rejected.
     pub local_accepted: std::sync::atomic::AtomicU64,
     pub local_rejected: std::sync::atomic::AtomicU64,
+    /// Local submits the node refused because it already held the scoop,
+    /// from a peer.
+    pub local_already_held: std::sync::atomic::AtomicU64,
 }
 
 /// Our own mempool: the scoops we want on chain, in submission order.
@@ -356,6 +359,14 @@ pub async fn run_peer(
         let mut client = match connected {
             Ok(Ok(c)) => c,
             Ok(Err(e)) => {
+                // No route to this address family (an IPv6 address on a
+                // host without IPv6): look again much later.
+                let unreachable = format!("{e:?}").contains("NetworkUnreachable");
+                if unreachable {
+                    debug!(peer = %name, %addr, "peer address unreachable; retrying in 30 min");
+                    sleep_or_cancel(Duration::from_secs(1800), &shutdown).await;
+                    continue;
+                }
                 warn!(peer = %name, %addr, error = %e, "peer connect failed");
                 sleep_or_cancel(backoff, &shutdown).await;
                 backoff = (backoff * 2).min(Duration::from_secs(60));
@@ -452,13 +463,26 @@ pub struct LocalReject {
     pub reason: String,
 }
 
-/// Submit the queue to the local node, in order, one at a time. The local
-/// node then holds our scoops in its mempool as before, and a child always
-/// reaches it after its parent. A full mempool makes a submit wait; peers
-/// can pull the scoops meanwhile.
+/// Whether a reject says the node already holds the transaction. Peers
+/// pull a scoop within milliseconds and can send it back to our own node
+/// before the local submit does; the node then finds every input already
+/// spent by the same transaction. Matched in the decoded form, in the text
+/// of a Conway mempool failure, and in that text as hex (the reason CBOR).
+pub fn is_already_held(reason: &str) -> bool {
+    const TEXT: &str = "All inputs are spent";
+    reason.contains("AllInputsAreSpent")
+        || reason.contains(TEXT)
+        || reason.contains(&hex::encode(TEXT))
+}
+
+/// Submit the queue to the local node, in order, one at a time, on one
+/// connection. The local node then holds our scoops in its mempool as
+/// before, and a child always reaches it after its parent. A full mempool
+/// makes a submit wait; peers can pull the scoops meanwhile.
 ///
 /// A scoop already removed from the queue when its turn comes is skipped.
-/// Each reject goes to `rejects`.
+/// A reject that says the node already holds the scoop counts as accepted
+/// ([`is_already_held`]). Each other reject goes to `rejects`.
 pub async fn run_local_submit(
     socket: String,
     magic: u64,
@@ -466,7 +490,9 @@ pub async fn run_local_submit(
     rejects: mpsc::UnboundedSender<LocalReject>,
     shutdown: CancellationToken,
 ) {
+    use crate::mempool::NodeSubmitError;
     use std::sync::atomic::Ordering::Relaxed;
+    let mut node: Option<(pallas_network::facades::NodeClient, u16)> = None;
     let mut last: Option<u64> = None;
     loop {
         let next = tokio::select! {
@@ -480,34 +506,62 @@ pub async fn run_local_submit(
         let mut attempt = 0u32;
         // A scoop removed from the queue meanwhile is not submitted.
         while let Some(cbor) = pool.body(&offer.hash) {
-            let result = tokio::select! {
-                _ = shutdown.cancelled() => return,
-                r = crate::mempool::submit_via_node(&socket, magic, &cbor) => r,
+            if node.is_none() {
+                match pallas_network::facades::NodeClient::connect(&socket, magic).await {
+                    Ok(mut client) => {
+                        let era =
+                            crate::mempool::current_era(&mut client).await.unwrap_or_else(|e| {
+                                warn!(error = %e, "unable to fetch node era; submitting as Conway");
+                                6
+                            });
+                        node = Some((client, era));
+                    }
+                    Err(e) => {
+                        attempt += 1;
+                        warn!(error = %e, attempt, "local node connect failed");
+                    }
+                }
+            }
+            let result = match &mut node {
+                Some((client, era)) => tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    r = crate::mempool::submit_on(client, *era, &cbor) => Some(r),
+                },
+                None => None,
             };
             match result {
-                Ok(()) => {
+                Some(Ok(())) => {
                     pool.metrics.local_accepted.fetch_add(1, Relaxed);
                     break;
                 }
-                Err(crate::mempool::NodeSubmitError::Rejected(reason)) => {
-                    pool.metrics.local_rejected.fetch_add(1, Relaxed);
-                    let _ = rejects.send(LocalReject {
-                        hash: offer.hash,
-                        reason,
-                    });
+                Some(Err(NodeSubmitError::Rejected(reason))) => {
+                    if is_already_held(&reason) {
+                        pool.metrics.local_already_held.fetch_add(1, Relaxed);
+                    } else {
+                        pool.metrics.local_rejected.fetch_add(1, Relaxed);
+                        let _ = rejects.send(LocalReject {
+                            hash: offer.hash,
+                            reason,
+                        });
+                    }
                     break;
                 }
-                Err(crate::mempool::NodeSubmitError::Transport(e)) => {
+                Some(Err(NodeSubmitError::Transport(e))) => {
                     attempt += 1;
-                    // Peers may still have the scoop; the local copy is not
-                    // worth stopping the queue for.
-                    if attempt >= 5 {
-                        warn!(tx_hash = %hex::encode(offer.hash), error = %e, "local submit failed 5 times; going on");
-                        break;
+                    warn!(error = %e, attempt, "local submit failed; reconnecting");
+                    if let Some((client, _)) = node.take() {
+                        client.abort().await;
                     }
-                    sleep_or_cancel(Duration::from_millis(500 * attempt as u64), &shutdown).await;
                 }
+                None => {}
             }
+            // Peers may still have the scoop; the local copy is not worth
+            // stopping the queue for.
+            if attempt >= 5 {
+                warn!(tx_hash = %hex::encode(offer.hash), "local submit failed 5 times; going on");
+                break;
+            }
+            sleep_or_cancel(Duration::from_millis(500 * attempt as u64), &shutdown).await;
         }
     }
 }
@@ -583,6 +637,12 @@ pub fn render_metrics(out: &mut String, pool: &OwnMempool) {
         m.local_accepted.load(Relaxed),
     );
     put(
+        "scooper_peer_submit_local_already_held_total",
+        "counter",
+        "Local submits refused because the node already held the scoop",
+        m.local_already_held.load(Relaxed),
+    );
+    put(
         "scooper_peer_submit_local_rejected_total",
         "counter",
         "Scoops the local node rejected",
@@ -627,6 +687,20 @@ mod tests {
             w.next(&pool, 0, 5).iter().map(|o| o.hash).collect::<Vec<_>>(),
             vec![h(4)]
         );
+    }
+
+    #[test]
+    fn already_held_matches_each_reason_form() {
+        // Decoded (Leios pallas), and the Conway mempool text raw and as hex.
+        assert!(is_already_held(
+            "DijkstraTxValidationError { error: ApplyTxError([AllInputsAreSpent]) }"
+        ));
+        let text = "All inputs are spent. Transaction has probably already been included";
+        assert!(is_already_held(text));
+        assert!(is_already_held(&format!("8201{}ff", hex::encode(text))));
+        assert!(!is_already_held(
+            "ApplyTxError([LedgerFailure(UtxowFailure(UtxoFailure(BadInputsUTxO"
+        ));
     }
 
     #[test]

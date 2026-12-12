@@ -827,6 +827,7 @@ impl Scooper {
     ///    while; if it names none, all the scoop's orders are. Without this
     ///    an order that makes every scoop fail would be rebuilt and offered
     ///    to the peers each cycle.
+    /// 4. No scoop is built until the next block.
     async fn handle_local_rejects(&mut self) {
         let Some(rx) = &mut self.v4_local_rejects else {
             return;
@@ -838,7 +839,8 @@ impl Scooper {
         if rejects.is_empty() {
             return;
         }
-        let until_slot = match self.current_tip_slot().await {
+        let tip = self.current_tip_slot().await;
+        let until_slot = match tip {
             Some(tip) => self.now_slot(tip) + TEMP_QUARANTINE_SLOTS,
             None => 0,
         };
@@ -890,6 +892,12 @@ impl Scooper {
             );
         }
         if changed {
+            // As after a reject at submit time: build nothing more until the
+            // next block, so the next scoop does not use the same stale
+            // state.
+            if let Some(tip) = tip {
+                self.backoff_until_after_slot = Some(tip);
+            }
             self.sync_in_flight_metrics();
             self.sync_quarantine_metrics();
             self.sync_own_mempool();

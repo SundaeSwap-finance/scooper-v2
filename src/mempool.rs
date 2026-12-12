@@ -518,7 +518,6 @@ pub async fn submit_via_node(
     network_magic: u64,
     cbor: &[u8],
 ) -> Result<(), NodeSubmitError> {
-    use pallas_network::miniprotocols::localtxsubmission::{EraTx, Response};
     let mut client = pallas_network::facades::NodeClient::connect(socket_path, network_magic)
         .await
         .map_err(|e| NodeSubmitError::Transport(e.to_string()))?;
@@ -528,9 +527,19 @@ pub async fn submit_via_node(
         warn!(error = %e, "unable to fetch node era; submitting as Conway");
         FALLBACK_ERA_CONWAY
     });
-    let result = client.submission().submit_tx(EraTx(era, cbor.to_vec())).await;
+    let result = submit_on(&mut client, era, cbor).await;
     client.abort().await;
-    match result {
+    result
+}
+
+/// Submit a tx on an open N2C connection, as `era`.
+pub(crate) async fn submit_on(
+    client: &mut pallas_network::facades::NodeClient,
+    era: u16,
+    cbor: &[u8],
+) -> Result<(), NodeSubmitError> {
+    use pallas_network::miniprotocols::localtxsubmission::{EraTx, Response};
+    match client.submission().submit_tx(EraTx(era, cbor.to_vec())).await {
         Ok(Response::Accepted) => Ok(()),
         Ok(Response::Rejected(reason)) => Err(NodeSubmitError::Rejected(hex::encode(&reason.0))),
         Err(e) => Err(NodeSubmitError::Transport(e.to_string())),
@@ -539,7 +548,9 @@ pub async fn submit_via_node(
 
 /// The node's current hard-fork era index, the era its ledger validates a
 /// submitted tx in.
-async fn current_era(client: &mut pallas_network::facades::NodeClient) -> anyhow::Result<u16> {
+pub(crate) async fn current_era(
+    client: &mut pallas_network::facades::NodeClient,
+) -> anyhow::Result<u16> {
     use pallas_network::miniprotocols::localstate::queries_v16;
     client.statequery().acquire(None).await?;
     let era = queries_v16::get_current_era(client.statequery()).await?;
