@@ -23,6 +23,7 @@ mod cbor_guard;
 mod config;
 mod datum_lookup;
 mod events;
+mod faucet;
 mod historical_state;
 mod instrumentation;
 mod mempool;

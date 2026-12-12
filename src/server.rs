@@ -251,6 +251,7 @@ pub async fn admin_server(
     metrics: Arc<Metrics>,
     intents: Option<crate::sundaev4::intents::IntentServiceHandle>,
     perf: Option<Arc<crate::performance::PerfHub>>,
+    faucet: Option<Arc<crate::faucet::Faucet>>,
     shutdown: CancellationToken,
 ) {
     let base = AdminServer {
@@ -271,6 +272,7 @@ pub async fn admin_server(
         metrics,
         intents,
         perf,
+        faucet,
         remote_addr: None,
     };
 
@@ -463,6 +465,7 @@ fn public_path_allowed(path: &str) -> bool {
             | "/status"
             | "/events"
             | "/performance/events"
+            | "/performance/faucet"
             | "/v4/strategy-intents"
     ) {
         return true;
@@ -531,6 +534,8 @@ struct AdminServer {
     intents: Option<crate::sundaev4::intents::IntentServiceHandle>,
     /// The performance feed, when configured.
     perf: Option<Arc<crate::performance::PerfHub>>,
+    /// The faucet proxy, when configured.
+    faucet: Option<Arc<crate::faucet::Faucet>>,
     /// Peer address of the connection this (per-connection) clone serves.
     /// `None` only on the base template before a connection is accepted.
     remote_addr: Option<SocketAddr>,
@@ -1171,6 +1176,7 @@ impl AdminServer {
             "/dashboard" => self.serve_dashboard(),
             "/events" => self.serve_sse(),
             "/performance/events" => self.serve_performance(),
+            "/performance/faucet" => self.serve_faucet(req).await,
             "/failures" => Self::json_response(
                 serde_json::to_string(&self.metrics.failures_snapshot()).unwrap(),
             ),
@@ -1475,6 +1481,59 @@ impl AdminServer {
             .header("Connection", "keep-alive")
             .header("Access-Control-Allow-Origin", "*")
             .body(Either::Right(SseBody { rx }))
+            .unwrap()
+    }
+
+    /// POST /performance/faucet: `{"address": "addr_test1…"}`. See
+    /// [`crate::faucet`]. The DEX page posts JSON from another origin, so
+    /// the browser asks first with OPTIONS.
+    async fn serve_faucet(&self, req: Request<IncomingBody>) -> Response<ResponseBody> {
+        use http_body_util::BodyExt;
+
+        let Some(faucet) = &self.faucet else {
+            return Self::error_response(hyper::StatusCode::NOT_FOUND, "faucet not configured");
+        };
+        match *req.method() {
+            hyper::Method::OPTIONS => {
+                return Response::builder()
+                    .status(hyper::StatusCode::NO_CONTENT)
+                    .header("Access-Control-Allow-Origin", "*")
+                    .header("Access-Control-Allow-Methods", "POST")
+                    .header("Access-Control-Allow-Headers", "content-type")
+                    .header("Access-Control-Max-Age", "86400")
+                    .body(Either::Left(Full::new(Bytes::new())))
+                    .unwrap();
+            }
+            hyper::Method::POST => {}
+            _ => return Self::error_response(hyper::StatusCode::METHOD_NOT_ALLOWED, "use POST"),
+        }
+
+        let forwarded_for =
+            req.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok()).map(str::to_string);
+        let Some(client) = crate::faucet::client_key(self.remote_addr, forwarded_for.as_deref())
+        else {
+            return Self::error_response(hyper::StatusCode::BAD_REQUEST, "unknown client address");
+        };
+
+        // An address is about 100 bytes; the cap stops a large body before
+        // it is buffered.
+        const MAX_BODY: usize = 4 * 1024;
+        let body = match http_body_util::Limited::new(req.into_body(), MAX_BODY).collect().await {
+            Ok(b) => b.to_bytes(),
+            Err(_) => {
+                return Self::error_response(
+                    hyper::StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("body rejected (limit {MAX_BODY} bytes)"),
+                );
+            }
+        };
+
+        let reply = faucet.claim(&body, &client).await;
+        Response::builder()
+            .status(reply.status)
+            .header("Content-Type", reply.content_type)
+            .header("Access-Control-Allow-Origin", "*")
+            .body(Either::Left(Full::new(reply.body)))
             .unwrap()
     }
 
@@ -2304,6 +2363,7 @@ mod protocol_stats_tests {
             metrics: Arc::new(Metrics::new()),
             intents: None,
             perf: None,
+            faucet: None,
             remote_addr: None,
         }
     }
@@ -2535,17 +2595,21 @@ mod listener_tests {
             metrics: Arc::new(Metrics::new()),
             intents: None,
             perf: None,
+            faucet: None,
             remote_addr: None,
         }
     }
 
     async fn start(visibility: Visibility) -> (SocketAddr, CancellationToken) {
+        start_server(bare_server(visibility)).await
+    }
+
+    async fn start_server(server: AdminServer) -> (SocketAddr, CancellationToken) {
         let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = probe.local_addr().unwrap();
         drop(probe);
         let shutdown = CancellationToken::new();
         let token = shutdown.clone();
-        let server = bare_server(visibility);
         tokio::spawn(async move { run_listener(addr, None, server, token).await });
         for _ in 0..50 {
             if tokio::net::TcpStream::connect(addr).await.is_ok() {
@@ -2588,6 +2652,40 @@ mod listener_tests {
         assert!(body.contains("<html") || body.contains("<!DOCTYPE") || body.contains("<body"));
         assert_eq!(get(addr, "/health").await.0, 200);
         assert_eq!(get(addr, "/status").await.0, 200);
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_public_listener_serves_the_faucet_to_other_origins() {
+        let mut server = bare_server(Visibility::Public);
+        let claims_file =
+            std::env::temp_dir().join(format!("faucet-route-{}.jsonl", std::process::id()));
+        let api_key_file = claims_file.with_extension("key");
+        std::fs::write(&api_key_file, "secret").unwrap();
+        server.faucet = Some(Arc::new(
+            crate::faucet::Faucet::new(&crate::faucet::FaucetConfig {
+                url: "http://127.0.0.1:9/".into(),
+                api_key_file,
+                claims_file,
+            })
+            .unwrap(),
+        ));
+        let (addr, shutdown) = start_server(server).await;
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/performance/faucet");
+
+        // The browser's preflight for a JSON post.
+        let res = client.request(reqwest::Method::OPTIONS, &url).send().await.unwrap();
+        assert_eq!(res.status().as_u16(), 204);
+        assert_eq!(res.headers()["access-control-allow-origin"], "*");
+        assert_eq!(
+            res.headers()["access-control-allow-headers"],
+            "content-type"
+        );
+
+        let res = client.post(&url).body("{}").send().await.unwrap();
+        assert_eq!(res.status().as_u16(), 400);
+        assert_eq!(res.headers()["access-control-allow-origin"], "*");
         shutdown.cancel();
     }
 

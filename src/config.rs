@@ -58,6 +58,9 @@ pub struct AppConfig {
     /// The performance feed (`/performance/events`); absent = off.
     #[serde(default)]
     pub performance: Option<crate::performance::PerformanceConfig>,
+    /// The faucet proxy (`/performance/faucet`); absent = off.
+    #[serde(default)]
+    pub faucet: Option<crate::faucet::FaucetConfig>,
     #[serde(default)]
     pub acropolis: config::Map<String, config::Value>,
 }

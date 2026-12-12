@@ -27,6 +27,7 @@ mod cbor_guard;
 mod config;
 mod datum_lookup;
 mod events;
+mod faucet;
 mod historical_state;
 mod instrumentation;
 mod mempool;
@@ -263,6 +264,17 @@ async fn run() -> Result<()> {
         _ => None,
     };
     let perf_hub = perf.as_ref().map(|(hub, _)| hub.clone());
+    let faucet = match &config.faucet {
+        // The faucet is an extra; without its key the feed still runs.
+        Some(cfg) => match faucet::Faucet::new(cfg) {
+            Ok(f) => Some(Arc::new(f)),
+            Err(e) => {
+                tracing::error!("faucet off: {e:#}");
+                None
+            }
+        },
+        None => None,
+    };
 
     // Captured before `protocol` moves into manager_loop.
     let mempool_spawn = protocol.v4.as_ref().and_then(|v4| {
@@ -382,6 +394,7 @@ async fn run() -> Result<()> {
         metrics.clone(),
         intents.clone(),
         perf_hub,
+        faucet,
         shutdown.child_token(),
     ));
 
