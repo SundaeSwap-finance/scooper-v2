@@ -717,17 +717,29 @@ impl Scooper {
                     // Check if this update settles one of our in-flight txs
                     if let Some(tx_hash) = self.v4_chain_tracker.find_settled_tx(&id, &pool.input) {
                         self.v4_chain_tracker.confirm_settlement(&id, &tx_hash);
-                    } else if let Some(root) = self.v4_chain_tracker.chain_root_spent(&id) {
+                    } else if let Some(root) = self.v4_chain_tracker.chain_root_spent(&id).cloned()
+                    {
                         // Another scoop settled. Our chain is still good if
                         // it builds on that scoop: the pool's new UTxO leads,
                         // through the mempool, to the UTxO our chain's first
                         // tx spends. Otherwise that scoop took our input:
                         // discard the chain, and the chains of the other
                         // pools its txs touch.
-                        let builds_on = self
-                            .v4_provisional
-                            .as_ref()
-                            .is_some_and(|p| p.lock().unwrap().reaches(&pool.input, root));
+                        let mut roots: Vec<TransactionInput> = match &self.v4_state {
+                            Some(s) => s
+                                .lock()
+                                .await
+                                .latest()
+                                .pools
+                                .values()
+                                .map(|p| p.input.clone())
+                                .collect(),
+                            None => Vec::new(),
+                        };
+                        roots.push(pool.input.clone());
+                        let builds_on = self.v4_provisional.as_ref().is_some_and(|p| {
+                            p.lock().unwrap().pool_view(&roots).reaches(&pool.input, &root)
+                        });
                         if builds_on {
                             debug!(pool = %id, "a scoop our chain builds on settled");
                         } else {
@@ -1569,10 +1581,11 @@ impl Scooper {
         if let Some(prov) = &self.v4_provisional {
             let lost = {
                 let prov = prov.lock().unwrap();
+                let view = prov.pool_view(v4_state.pools.values().map(|p| &p.input));
                 lost_pools(
                     self.v4_chain_tracker.in_flight_pool_spends(),
                     &own_tx_hashes,
-                    |i| prov.pool_spender(i),
+                    |i| view.spender(i),
                 )
             };
             for (ident, winner) in &lost {
@@ -1598,13 +1611,14 @@ impl Scooper {
         > = match &self.v4_provisional {
             Some(prov) => {
                 let prov = prov.lock().unwrap();
+                let view = prov.pool_view(v4_state.pools.values().map(|p| &p.input));
                 v4_state
                     .pools
                     .iter()
                     .filter_map(|(ident, pool)| {
                         let own = self.v4_chain_tracker.latest_predicted_pool(ident);
                         let start = own.map_or(&pool.input, |o| &o.input);
-                        let tip = prov.pool_tip(start)?;
+                        let tip = view.tip(start)?;
                         Some((ident.clone(), (tip.pool.clone(), tip.source_tx.clone())))
                     })
                     .collect()

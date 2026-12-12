@@ -331,13 +331,94 @@ impl ProvisionalState {
         self.pools.values().filter(|fp| !fp.gone)
     }
 
-    /// The live mempool tx that spends this pool UTxO, if any.
-    pub fn pool_spender(&self, input: &crate::cardano_types::TransactionInput) -> Option<&[u8]> {
-        self.pools.get(input).filter(|fp| !fp.gone).map(|fp| fp.source_tx.as_slice())
+    /// A view of the pool links that can still be valid, given the
+    /// confirmed pool UTxOs. A mempool scoop is usable when every pool UTxO
+    /// it spends is confirmed, or is created by another usable scoop.
+    ///
+    /// A block that confirms a conflicting tx makes a scoop invalid on all
+    /// of its pools at once. The node drops it, but the monitor sees that
+    /// only at its next snapshot, which can be a minute later; until then
+    /// the scooper would build on the dead scoop's outputs, and the node
+    /// would reject each of those builds. The view drops such a scoop as
+    /// soon as the confirmed UTxOs move.
+    ///
+    /// Each round walks every pool from its confirmed UTxO (at most one
+    /// lookup per link) and drops the scoops that spend a UTxO no walk
+    /// reached. It ends when a round drops nothing, after at most one round
+    /// per scoop.
+    pub fn pool_view<'a>(
+        &'a self,
+        confirmed: impl IntoIterator<Item = &'a crate::cardano_types::TransactionInput>,
+    ) -> PoolView<'a> {
+        let roots: Vec<&crate::cardano_types::TransactionInput> = confirmed.into_iter().collect();
+        let mut usable: BTreeSet<&[u8]> = self
+            .by_tx
+            .iter()
+            .filter(|(_, e)| !e.gone && !e.predicted_pools.is_empty())
+            .map(|(h, _)| h.as_slice())
+            .collect();
+        loop {
+            let mut reached: BTreeSet<&crate::cardano_types::TransactionInput> = BTreeSet::new();
+            for root in &roots {
+                let mut at = *root;
+                for _ in 0..=self.pools.len() {
+                    reached.insert(at);
+                    match self
+                        .pools
+                        .get(at)
+                        .filter(|fp| !fp.gone && usable.contains(fp.source_tx.as_slice()))
+                    {
+                        Some(fp) => at = &fp.pool.input,
+                        None => break,
+                    }
+                }
+            }
+            let before = usable.len();
+            usable.retain(|h| {
+                self.by_tx
+                    .get(*h)
+                    .is_some_and(|e| e.predicted_pools.iter().all(|s| reached.contains(s)))
+            });
+            if usable.len() == before {
+                break;
+            }
+        }
+        PoolView {
+            state: self,
+            usable,
+        }
+    }
+
+    pub fn counts(&self) -> (usize, usize) {
+        (self.orders.len(), self.spent.len())
+    }
+}
+
+/// The usable pool links of a [`ProvisionalState`]: see
+/// [`ProvisionalState::pool_view`].
+pub struct PoolView<'a> {
+    state: &'a ProvisionalState,
+    usable: BTreeSet<&'a [u8]>,
+}
+
+impl<'a> PoolView<'a> {
+    fn link(
+        &self,
+        input: &crate::cardano_types::TransactionInput,
+    ) -> Option<&'a ForeignPoolPrediction> {
+        self.state
+            .pools
+            .get(input)
+            .filter(|fp| !fp.gone && self.usable.contains(fp.source_tx.as_slice()))
+    }
+
+    /// The usable mempool tx that spends this pool UTxO, if any.
+    pub fn spender(&self, input: &crate::cardano_types::TransactionInput) -> Option<&'a [u8]> {
+        self.link(input).map(|fp| fp.source_tx.as_slice())
     }
 
     /// Whether pool UTxO `from` leads to `target`: they are the same UTxO,
-    /// or live mempool scoops spend one after the other from `from` to
+    /// or usable mempool scoops spend one after the other from `from` to
     /// `target`.
     pub fn reaches(
         &self,
@@ -345,11 +426,11 @@ impl ProvisionalState {
         target: &crate::cardano_types::TransactionInput,
     ) -> bool {
         let mut at = from;
-        for _ in 0..=self.pools.len() {
+        for _ in 0..=self.state.pools.len() {
             if at == target {
                 return true;
             }
-            match self.pools.get(at).filter(|fp| !fp.gone) {
+            match self.link(at) {
                 Some(fp) => at = &fp.pool.input,
                 None => return false,
             }
@@ -357,18 +438,17 @@ impl ProvisionalState {
         false
     }
 
-    /// The tip of the mempool chain that starts at pool UTxO `from`: follow
-    /// each live tx that spends the current UTxO to the UTxO it creates.
-    /// None when no live tx spends `from`. Each step is one map lookup; the
-    /// walk cannot take more steps than there are links.
-    pub fn pool_tip(
+    /// The tip of the usable mempool chain that starts at pool UTxO `from`:
+    /// follow each usable tx that spends the current UTxO to the UTxO it
+    /// creates. None when no usable tx spends `from`.
+    pub fn tip(
         &self,
         from: &crate::cardano_types::TransactionInput,
-    ) -> Option<&ForeignPoolPrediction> {
+    ) -> Option<&'a ForeignPoolPrediction> {
         let mut tip = None;
         let mut at = from;
-        for _ in 0..self.pools.len() {
-            match self.pools.get(at).filter(|fp| !fp.gone) {
+        for _ in 0..self.state.pools.len() {
+            match self.link(at) {
                 Some(fp) => {
                     tip = Some(fp);
                     at = &fp.pool.input;
@@ -377,10 +457,6 @@ impl ProvisionalState {
             }
         }
         tip
-    }
-
-    pub fn counts(&self) -> (usize, usize) {
-        (self.orders.len(), self.spent.len())
     }
 }
 
@@ -763,8 +839,11 @@ async fn watch_mempool(
                         fp.pool.input.0.index,
                     ));
                 }
+                let roots: Vec<crate::cardano_types::TransactionInput> =
+                    context.values().map(|(i, _)| i.clone()).collect();
+                let view = prov.pool_view(&roots);
                 for (input, pool) in context.values_mut() {
-                    if let Some(tip) = prov.pool_tip(input) {
+                    if let Some(tip) = view.tip(input) {
                         *input = tip.pool.input.clone();
                         *pool = tip.pool.clone();
                     }
@@ -1165,39 +1244,44 @@ mod tests {
         assert_eq!(state.dispatchable_orders().len(), 0);
     }
 
-    #[test]
-    fn foreign_pool_prediction_lifecycle() {
+    /// A pool with no value, created at output 0 of tx `[tx_byte; 32]`.
+    fn dummy_pool(
+        ident: &crate::sundaev3::Ident,
+        tx_byte: u8,
+    ) -> Arc<crate::sundaev4::SundaeV4Pool> {
         use crate::bigint::BigInt;
         use crate::cardano_types::TransactionInput;
-        use crate::sundaev3::Ident;
         use crate::sundaev4::{PoolDatum, PoolType, Rational};
+        Arc::new(crate::sundaev4::SundaeV4Pool {
+            input: TransactionInput::new([tx_byte; 32].into(), 0),
+            address: Vec::new(),
+            value: Default::default(),
+            pool_datum: PoolDatum {
+                assets: vec![],
+                total_lp: BigInt::from(0),
+                circulating_lp: BigInt::from(0),
+                preminted_lp: BigInt::from(0),
+                identifier: ident.clone(),
+                actions: vec![],
+                module_state: vec![],
+                min_surplus: BigInt::from(0),
+                extension: crate::sundaev4::plutus_void(),
+            },
+            pool_type: PoolType::ConstantProduct {
+                fee: Rational {
+                    num: BigInt::from(3),
+                    den: BigInt::from(1000),
+                },
+            },
+            slot: 1,
+            fee_split_config: None,
+        })
+    }
 
-        fn dummy_pool(ident: &Ident, tx_byte: u8) -> Arc<crate::sundaev4::SundaeV4Pool> {
-            Arc::new(crate::sundaev4::SundaeV4Pool {
-                input: TransactionInput::new([tx_byte; 32].into(), 0),
-                address: Vec::new(),
-                value: Default::default(),
-                pool_datum: PoolDatum {
-                    assets: vec![],
-                    total_lp: BigInt::from(0),
-                    circulating_lp: BigInt::from(0),
-                    preminted_lp: BigInt::from(0),
-                    identifier: ident.clone(),
-                    actions: vec![],
-                    module_state: vec![],
-                    min_surplus: BigInt::from(0),
-                    extension: crate::sundaev4::plutus_void(),
-                },
-                pool_type: PoolType::ConstantProduct {
-                    fee: Rational {
-                        num: BigInt::from(3),
-                        den: BigInt::from(1000),
-                    },
-                },
-                slot: 1,
-                fee_split_config: None,
-            })
-        }
+    #[test]
+    fn foreign_pool_prediction_lifecycle() {
+        use crate::cardano_types::TransactionInput;
+        use crate::sundaev3::Ident;
 
         let mut state = ProvisionalState::default();
         let ident = Ident::new(&[0x77]);
@@ -1211,13 +1295,17 @@ mod tests {
             vec![],
             vec![(ident.clone(), predicted, base_input.clone())],
         );
-        let first = state.pool_tip(&base_input).expect("one link");
-        assert_eq!(first.source_tx, foreign_tx);
-        assert_eq!(state.pool_spender(&base_input), Some(foreign_tx.as_slice()));
+        let first_input = {
+            let v = state.pool_view([&base_input]);
+            let first = v.tip(&base_input).expect("one link");
+            assert_eq!(first.source_tx, foreign_tx);
+            assert_eq!(v.spender(&base_input), Some(foreign_tx.as_slice()));
+            first.pool.input.clone()
+        };
 
         // Two more scoops chain on the first: the walk from the confirmed
         // UTxO reaches the last, and a walk from the middle does too.
-        let mid_input = first.pool.input.clone();
+        let mid_input = first_input;
         let foreign_tx2 = vec![0xF1; 32];
         state.note_tx(
             foreign_tx2.clone(),
@@ -1225,7 +1313,8 @@ mod tests {
             vec![],
             vec![(ident.clone(), dummy_pool(&ident, 0xF1), mid_input.clone())],
         );
-        let tip2_input = state.pool_tip(&base_input).unwrap().pool.input.clone();
+        let tip2_input =
+            state.pool_view([&base_input]).tip(&base_input).unwrap().pool.input.clone();
         let foreign_tx3 = vec![0xF2; 32];
         state.note_tx(
             foreign_tx3.clone(),
@@ -1233,28 +1322,99 @@ mod tests {
             vec![],
             vec![(ident.clone(), dummy_pool(&ident, 0xF2), tip2_input.clone())],
         );
-        assert_eq!(state.pool_tip(&base_input).unwrap().source_tx, foreign_tx3);
-        assert_eq!(state.pool_tip(&mid_input).unwrap().source_tx, foreign_tx3);
+        {
+            let v = state.pool_view([&base_input]);
+            assert_eq!(v.tip(&base_input).unwrap().source_tx, foreign_tx3);
+            assert_eq!(v.tip(&mid_input).unwrap().source_tx, foreign_tx3);
+            // The confirmed UTxO leads to each link's output, and not back.
+            assert!(v.reaches(&base_input, &tip2_input));
+            assert!(v.reaches(&mid_input, &mid_input));
+            assert!(!v.reaches(&tip2_input, &mid_input));
+        }
         assert_eq!(state.live_pool_links().count(), 3);
-
-        // The confirmed UTxO leads to each link's output, and not back.
-        assert!(state.reaches(&base_input, &tip2_input));
-        assert!(state.reaches(&mid_input, &mid_input));
-        assert!(!state.reaches(&tip2_input, &mid_input));
 
         // The tip leaves the mempool: the walk stops one link earlier.
         state.set_gone(&foreign_tx3, true);
-        assert_eq!(state.pool_tip(&base_input).unwrap().source_tx, foreign_tx2);
-        assert_eq!(state.pool_spender(&tip2_input), None);
+        {
+            let v = state.pool_view([&base_input]);
+            assert_eq!(v.tip(&base_input).unwrap().source_tx, foreign_tx2);
+            assert_eq!(v.spender(&tip2_input), None);
+        }
         state.set_gone(&foreign_tx3, false);
 
-        // The first confirms: the walk from its output still reaches the tip.
+        // A block moves the pool past the first scoop (the indexer is ahead
+        // of the monitor): the walk from the new confirmed UTxO reaches the
+        // tip. With the old confirmed UTxO gone from the roots, nothing
+        // reaches the first scoop, so it is not usable.
+        {
+            let v = state.pool_view([&mid_input]);
+            assert_eq!(v.tip(&mid_input).unwrap().source_tx, foreign_tx3);
+            assert_eq!(v.spender(&base_input), None);
+        }
         state.remove_tx(&foreign_tx);
-        assert!(state.pool_tip(&base_input).is_none());
-        assert_eq!(state.pool_tip(&mid_input).unwrap().source_tx, foreign_tx3);
         state.remove_tx(&foreign_tx2);
         state.remove_tx(&foreign_tx3);
         assert_eq!(state.live_pool_links().count(), 0);
+    }
+
+    /// A block confirms a tx that takes one pool UTxO of a two-pool scoop.
+    /// The node drops the scoop; before the monitor sees that, the view
+    /// must not offer the scoop's output on the OTHER pool either, nor
+    /// anything chained on it.
+    #[test]
+    fn a_scoop_that_lost_one_pool_is_unusable_on_all_its_pools() {
+        use crate::cardano_types::TransactionInput;
+        use crate::sundaev3::Ident;
+        use std::sync::Arc;
+
+        let pool_on = |ident: &Ident, out: TransactionInput| {
+            Arc::new(crate::sundaev4::SundaeV4Pool {
+                input: out,
+                ..(*dummy_pool(ident, 0)).clone()
+            })
+        };
+        let (a, b) = (Ident::new(&[0xA]), Ident::new(&[0xB]));
+        let (a0, b0) = (
+            TransactionInput::new([0xA0; 32].into(), 0),
+            TransactionInput::new([0xB0; 32].into(), 0),
+        );
+        let scoop = vec![0x51; 32];
+        let (a1, b1) = (
+            TransactionInput::new([0x51; 32].into(), 0),
+            TransactionInput::new([0x51; 32].into(), 1),
+        );
+        let mut state = ProvisionalState::default();
+        state.note_tx(
+            scoop.clone(),
+            vec![],
+            vec![],
+            vec![
+                (a.clone(), pool_on(&a, a1.clone()), a0.clone()),
+                (b.clone(), pool_on(&b, b1.clone()), b0.clone()),
+            ],
+        );
+        // A later scoop chains on pool B's output.
+        let child = vec![0x52; 32];
+        state.note_tx(
+            child.clone(),
+            vec![],
+            vec![],
+            vec![(
+                b.clone(),
+                pool_on(&b, TransactionInput::new([0x52; 32].into(), 0)),
+                b1.clone(),
+            )],
+        );
+        assert_eq!(
+            state.pool_view([&a0, &b0]).tip(&b0).unwrap().source_tx,
+            child
+        );
+
+        // A block moves pool A to a UTxO the scoop does not spend.
+        let a_other = TransactionInput::new([0xEE; 32].into(), 0);
+        let v = state.pool_view([&a_other, &b0]);
+        assert!(v.tip(&b0).is_none(), "the scoop and its child are dead");
+        assert_eq!(v.spender(&b0), None);
     }
 
     /// A partial-fill scoop's continuation output is a REAL order-creating
