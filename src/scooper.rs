@@ -80,6 +80,11 @@ pub struct Scooper {
     /// over the per-tx execution limits in a scoop of its own. The router
     /// takes the lower of this and what the order's fee budget buys.
     route_pool_caps: BTreeMap<TransactionInput, usize>,
+    /// Swap orders the router found no route for, with the state of their
+    /// pair when it looked. Such an order is skipped until that state
+    /// changes: until then the router would find no route again, and on a
+    /// large backlog those retries took most of each cycle.
+    no_route: BTreeMap<TransactionInput, PairState>,
     /// Loaded + verified Butane runtime (None = integration disabled).
     v4_butane: Option<crate::sundaev4::butane::ButaneRuntime>,
     /// Loaded Cardano-Swaps runtime (None = integration disabled).
@@ -258,6 +263,7 @@ impl Scooper {
             last_paused_warn: None,
             quarantine: BTreeMap::new(),
             route_pool_caps: BTreeMap::new(),
+            no_route: BTreeMap::new(),
             v4_provisional,
             v4_node_submit,
             last_node_reject: None,
@@ -723,11 +729,13 @@ impl Scooper {
                     trace!(slot, order = %order.input, pools = ?pool_ids, "v4 order scooped");
                     self.quarantine.remove(&order.input);
                     self.route_pool_caps.remove(&order.input);
+                    self.no_route.remove(&order.input);
                 }
                 IndexEvent::V4OrderCancelled { order, .. } => {
                     trace!(slot, order = %order.input, "v4 order cancelled");
                     self.quarantine.remove(&order.input);
                     self.route_pool_caps.remove(&order.input);
+                    self.no_route.remove(&order.input);
                 }
                 IndexEvent::V4SettingsUpdated { .. } => {
                     trace!(slot, "v4 settings updated");
@@ -1544,6 +1552,13 @@ impl Scooper {
                 );
             }
         }
+        // Orders that found no route this cycle, with their pair's state;
+        // recorded in `self.no_route` after the loop.
+        let mut no_route_found: Vec<(TransactionInput, PairState)> = Vec::new();
+        // Swaps skipped because their pair has not changed since they found
+        // no route.
+        let mut skip_no_route_unchanged = 0u32;
+        let edges_now = Arc::new(conversion_edges.clone());
         'orders: for order in &candidates {
             if accum.order_count() >= self.v4_batch_limits.max_orders {
                 break;
@@ -1806,6 +1821,12 @@ impl Scooper {
                     if offer_asset == ask_asset {
                         continue 'orders;
                     }
+                    let pair_state =
+                        PairState::of(&pools_filtered, &edges_now, offer_asset, ask_asset);
+                    if self.no_route.get(&order.input) == Some(&pair_state) {
+                        skip_no_route_unchanged += 1;
+                        continue 'orders;
+                    }
                     // Filtered after the overlay, never before — see
                     // `PoolAllowlists::retain_visible`.
                     let (pool_view, withheld_by_allowlist) =
@@ -1967,6 +1988,7 @@ impl Scooper {
                             skip_no_route_allowlisted += 1;
                         }
                         skip_no_route += 1;
+                        no_route_found.push((order.input.clone(), pair_state));
                         continue 'orders;
                     };
                     // The deployed route module validates only a strictly
@@ -2109,6 +2131,14 @@ impl Scooper {
             accum = candidate;
             checkpoints.push(accum.clone());
         }
+        self.no_route.extend(no_route_found);
+        if skip_no_route_unchanged > 0 {
+            debug!(
+                skip_no_route_unchanged,
+                no_route_orders = self.no_route.len(),
+                "skipped swaps with no route whose pair has not changed",
+            );
+        }
         if narrow_routed.iter().any(|n| *n > 0) {
             info!(
                 pending = candidates.len(),
@@ -2129,6 +2159,7 @@ impl Scooper {
                 skip_no_pool,
                 skip_add_failed,
                 skip_no_route,
+                skip_no_route_unchanged,
                 skip_no_route_allowlisted,
                 skip_not_allowlisted,
                 skip_route_failed,
@@ -3946,6 +3977,37 @@ impl Scooper {
 /// The JSON portion is the Ogmios error object with structure:
 ///   `{"code":...,"data":{"badInputs":["txhash#idx",...]}}`
 /// Whether the order's constraint list names the route module.
+/// What the router saw of a swap's pair: the pools that hold what it
+/// offers or what it asks, each at its current UTxO, and the conversion
+/// edges. Every route starts at a pool or edge holding the offer and ends
+/// at one holding the ask, so a new or changed pool there changes this.
+/// A change in a pool between them does not; such an order waits for its
+/// own pair to change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PairState {
+    pools: Vec<TransactionInput>,
+    edges: Arc<Vec<crate::sundaev4::conversions::ConversionEdge>>,
+}
+
+impl PairState {
+    fn of(
+        pools: &BTreeMap<crate::sundaev3::Ident, Arc<crate::sundaev4::SundaeV4Pool>>,
+        edges: &Arc<Vec<crate::sundaev4::conversions::ConversionEdge>>,
+        offer: &crate::cardano_types::AssetClass,
+        ask: &crate::cardano_types::AssetClass,
+    ) -> Self {
+        let pools = pools
+            .values()
+            .filter(|pool| pool.pool_datum.assets.iter().any(|(a, _)| a == offer || a == ask))
+            .map(|pool| pool.input.clone())
+            .collect();
+        Self {
+            pools,
+            edges: edges.clone(),
+        }
+    }
+}
+
 fn carries_route_constraint(
     exec: &ScooperExecution,
     order: &crate::sundaev4::SundaeV4Order,
@@ -4185,3 +4247,62 @@ mod reject_dump_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod pair_state_tests {
+    use std::{collections::BTreeMap, sync::Arc};
+
+    use super::PairState;
+    use crate::{
+        cardano_types::TransactionInput,
+        sundaev4::test_harness::{TestEnv, ada, make_pool, token_a, token_b, token_e, token_f},
+    };
+
+    /// A swap that found no route waits for its own pair: a scoop on a pool
+    /// outside the pair leaves the state equal, and a scoop on a pool of the
+    /// pair, a new pool for the pair, or a new conversion edge changes it.
+    #[test]
+    fn pair_state_changes_only_with_the_pairs_pools_and_edges() {
+        let env = TestEnv::from_blueprint_file("test/fixtures/preview-audited-blueprint.json");
+        let pair = make_pool(&env, 1, token_a(), 1_000_000, token_b(), 100);
+        let other = make_pool(&env, 2, ada(), 1_000_000, token_e(), 1_000_000);
+        let ident = |p: &Arc<crate::sundaev4::SundaeV4Pool>| p.pool_datum.identifier.clone();
+        let pools: BTreeMap<_, _> =
+            [(ident(&pair), pair.clone()), (ident(&other), other.clone())].into_iter().collect();
+        let no_edges = Arc::new(Vec::new());
+        let before = PairState::of(&pools, &no_edges, &token_a(), &token_b());
+        assert_eq!(before.pools, vec![pair.input.clone()]);
+
+        let scooped = |p: &Arc<crate::sundaev4::SundaeV4Pool>, byte: u8| {
+            let mut next = (**p).clone();
+            next.input = TransactionInput::new([byte; 32].into(), 0);
+            Arc::new(next)
+        };
+
+        let mut outside = pools.clone();
+        outside.insert(ident(&other), scooped(&other, 7));
+        assert_eq!(PairState::of(&outside, &no_edges, &token_a(), &token_b()), before);
+
+        let mut inside = pools.clone();
+        inside.insert(ident(&pair), scooped(&pair, 8));
+        assert_ne!(PairState::of(&inside, &no_edges, &token_a(), &token_b()), before);
+
+        let added = make_pool(&env, 3, token_b(), 1_000_000, token_f(), 1_000_000);
+        let mut grown = pools.clone();
+        grown.insert(ident(&added), added);
+        assert_ne!(PairState::of(&grown, &no_edges, &token_a(), &token_b()), before);
+
+        let edge = crate::sundaev4::conversions::ConversionEdge {
+            key: "test".into(),
+            from: token_a(),
+            to: token_b(),
+            rate_num: 1.into(),
+            rate_den: 1.into(),
+            fee_bps: 0,
+            max_input: None,
+        };
+        let edges = Arc::new(vec![edge]);
+        assert_ne!(PairState::of(&pools, &edges, &token_a(), &token_b()), before);
+    }
+}
+
