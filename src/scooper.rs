@@ -1399,7 +1399,7 @@ impl Scooper {
                 .map(|p| {
                     let prov = p.lock().unwrap();
                     let (o, sp) = prov.counts();
-                    (o, sp, prov.foreign_pools().len())
+                    (o, sp, prov.live_pool_links().count())
                 })
                 .unwrap_or((0, 0, 0));
             self.metrics.update_ops(crate::metrics::OpsSnapshot {
@@ -1543,49 +1543,63 @@ impl Scooper {
         //      pre-spend pool input and the resulting tx would race itself —
         //      node returns BadInputsUTxO since our own predecessor tx in the
         //      mempool already consumed that input.
-        // Foreign scoop predictions from the mempool: other actors' txs
-        // spending pools we track. Our own submissions also land in the
-        // provisional store (the monitor can't tell), so filter them by our
-        // in-flight set — the chain tracker is authoritative for ours.
+        // Mempool scoops, ours or anyone's, chain pool UTxOs: each spends
+        // the pool's UTxO and creates the next (see
+        // `ProvisionalState::pool_tip`). Whose scoop it is does not matter
+        // for building on it, so the scooper builds on the tip.
+        //
+        // A conflict: a mempool tx that is not one of our in-flight scoops
+        // spends a pool UTxO one of them spends. The node holds only one of
+        // the two, so ours lost. Discard our chain now and build on the tip,
+        // instead of waiting for a block to tell us. An earlier scoop of
+        // ours that the tracker dropped (a restart, an expiry) counts as
+        // "not ours" here, and the new chain builds on it.
         let own_tx_hashes = self.v4_chain_tracker.in_flight_tx_hashes();
-        let mut foreign_pools: BTreeMap<
-            crate::sundaev3::Ident,
-            (
-                Arc<crate::sundaev4::SundaeV4Pool>,
-                Vec<u8>,
-                TransactionInput,
-            ),
-        > = BTreeMap::new();
         if let Some(prov) = &self.v4_provisional {
-            for (ident, fp) in prov.lock().unwrap().foreign_pools() {
-                if own_tx_hashes.iter().any(|h| h.as_ref() == fp.source_tx.as_slice()) {
-                    continue;
+            let lost = {
+                let prov = prov.lock().unwrap();
+                lost_pools(
+                    self.v4_chain_tracker.in_flight_pool_spends(),
+                    &own_tx_hashes,
+                    |i| prov.pool_spender(i),
+                )
+            };
+            for (ident, winner) in &lost {
+                if self.v4_chain_tracker.latest_predicted_pool(ident).is_some() {
+                    warn!(
+                        pool = %ident,
+                        mempool_tx = %hex::encode(winner),
+                        "a mempool scoop spends a pool UTxO our in-flight chain spends; \
+                         discarding ours and building on the mempool's tip",
+                    );
+                    self.v4_chain_tracker.discard_chain_and_related(ident);
                 }
-                foreign_pools.insert(ident, (fp.pool, fp.source_tx, fp.spent_input));
             }
         }
-        // Conflict rule: a foreign tx spending the same base UTxO as our
-        // in-flight chain can only be in OUR node's mempool if our tx no
-        // longer is (the node rejects conflicting txs). We lost the race —
-        // discard our chain now and rebuild on theirs, instead of waiting
-        // for the block to tell us.
-        for (ident, (_, source, spent_input)) in &foreign_pools {
-            if self.v4_chain_tracker.latest_predicted_pool(ident).is_some()
-                && let Some(base) = v4_state.pools.get(ident)
-                && &base.input == spent_input
-            {
-                warn!(
-                    pool = %ident,
-                    foreign = %hex::encode(source),
-                    "foreign mempool scoop conflicts with our in-flight chain; rebuilding on theirs",
-                );
-                self.v4_chain_tracker.discard_chain_and_related(ident);
-            }
-        }
-        // Effective pool per ident: our chain tip normally; the foreign
-        // prediction when it IS the tip (it spends our latest predicted
-        // output — someone chained on us) or when we have no chain.
+        // Effective pool per ident: walk the mempool's links from our chain's
+        // tip (or from the confirmed UTxO when we have no chain) and build on
+        // the last. A pool whose state came from a mempool scoop records that
+        // scoop as the new tx's parent, so an eviction cascades to us.
         let mut foreign_pool_parent: BTreeMap<crate::sundaev3::Ident, Vec<u8>> = BTreeMap::new();
+        let mempool_tips: BTreeMap<
+            crate::sundaev3::Ident,
+            (Arc<crate::sundaev4::SundaeV4Pool>, Vec<u8>),
+        > = match &self.v4_provisional {
+            Some(prov) => {
+                let prov = prov.lock().unwrap();
+                v4_state
+                    .pools
+                    .iter()
+                    .filter_map(|(ident, pool)| {
+                        let own = self.v4_chain_tracker.latest_predicted_pool(ident);
+                        let start = own.map_or(&pool.input, |o| &o.input);
+                        let tip = prov.pool_tip(start)?;
+                        Some((ident.clone(), (tip.pool.clone(), tip.source_tx.clone())))
+                    })
+                    .collect()
+            }
+            None => BTreeMap::new(),
+        };
         // Pools whose keeper-maintained rate is stale, or whose vault cannot
         // be read, are withheld like a blacklisted pool: their orders wait.
         let pools_filtered: std::collections::BTreeMap<_, _> = v4_state
@@ -1621,17 +1635,12 @@ impl Scooper {
             })
             .map(|(ident, pool)| {
                 let own = self.v4_chain_tracker.latest_predicted_pool(ident);
-                let foreign = foreign_pools.get(ident);
-                let effective = match (own, foreign) {
-                    (Some(own), Some((fpool, fsource, fspent))) if fspent == &own.input => {
-                        foreign_pool_parent.insert(ident.clone(), fsource.clone());
-                        fpool.clone()
+                let effective = match (mempool_tips.get(ident), own) {
+                    (Some((tip, source)), _) => {
+                        foreign_pool_parent.insert(ident.clone(), source.clone());
+                        tip.clone()
                     }
-                    (Some(own), _) => own.pool.clone(),
-                    (None, Some((fpool, fsource, _))) => {
-                        foreign_pool_parent.insert(ident.clone(), fsource.clone());
-                        fpool.clone()
-                    }
+                    (None, Some(own)) => own.pool.clone(),
                     (None, None) => pool.clone(),
                 };
                 (ident.clone(), effective)
@@ -3461,11 +3470,17 @@ impl Scooper {
                     })
                     .collect();
 
+                let spent_pools: Vec<_> = final_plan
+                    .batches
+                    .iter()
+                    .map(|b| (b.pool_ident.clone(), b.pool.input.clone()))
+                    .collect();
                 let in_flight = InFlightTx {
                     tx_hash: final_tx.tx_hash,
                     pool_idents: pool_idents.clone(),
                     consumed_orders,
                     predicted_pools,
+                    spent_pools,
                     ttl: final_tx.ttl,
                     provisional_parents: tx_provisional_parents,
                     consumed_wallet_inputs: funding_owned
@@ -3731,10 +3746,18 @@ impl Scooper {
                 // falls through to the block backoff.
                 let contested: Vec<&Ident> = match &self.v4_provisional {
                     Some(prov) => {
-                        let live = prov.lock().unwrap().foreign_pools();
+                        let own = self.v4_chain_tracker.in_flight_tx_hashes();
+                        let prov = prov.lock().unwrap();
                         pool_idents
                             .iter()
-                            .filter(|ident| live.iter().any(|(i, fp)| i == *ident && !fp.gone))
+                            .filter(|ident| {
+                                prov.live_pool_links().any(|fp| {
+                                    &fp.pool.pool_datum.identifier == *ident
+                                        && !own
+                                            .iter()
+                                            .any(|h| h.as_ref() == fp.source_tx.as_slice())
+                                })
+                            })
                             .collect()
                     }
                     None => Vec::new(),
@@ -4208,6 +4231,65 @@ enum OrderInvalidReason {
     NoPools,
     ValueError(ValueError),
     PoolErrors(BTreeMap<Ident, PoolError>),
+}
+
+/// The pools where a mempool tx that is not one of ours spends a pool UTxO
+/// one of our in-flight scoops spends, with that tx's hash. The node holds
+/// only one of two such txs, so our scoop there lost. `spends` lists every
+/// (pool, pool UTxO) our in-flight scoops spend; `spender` names the live
+/// mempool tx that spends a pool UTxO.
+fn lost_pools<'a, 'b>(
+    spends: impl Iterator<Item = (&'a crate::sundaev3::Ident, &'a TransactionInput)>,
+    own: &BTreeSet<pallas_crypto::hash::Hash<32>>,
+    spender: impl Fn(&TransactionInput) -> Option<&'b [u8]>,
+) -> BTreeMap<crate::sundaev3::Ident, Vec<u8>> {
+    spends
+        .filter_map(|(ident, spent)| {
+            let by = spender(spent)?;
+            (!own.iter().any(|h| h.as_ref() == by)).then(|| (ident.clone(), by.to_vec()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod lost_pools_tests {
+    use super::lost_pools;
+    use crate::cardano_types::TransactionInput;
+    use crate::sundaev3::Ident;
+    use pallas_crypto::hash::Hash;
+    use std::collections::BTreeSet;
+
+    fn utxo(b: u8) -> TransactionInput {
+        TransactionInput::new([b; 32].into(), 0)
+    }
+
+    #[test]
+    fn a_chain_built_on_a_mempool_scoop_is_not_in_conflict_with_it() {
+        // Scoop X (not ours) spends the confirmed pool UTxO; our chain
+        // spends X's output. Nothing else spends X's output: no conflict.
+        // The old check compared X's input with the confirmed UTxO and
+        // discarded our chain on every cycle.
+        let pool = Ident::new(&[7]);
+        let (confirmed, x_out) = (utxo(1), utxo(2));
+        let x = [0xAA; 32];
+        let spends = [(&pool, &x_out)];
+        let spender = |i: &TransactionInput| (i == &confirmed).then_some(&x[..]);
+        assert!(lost_pools(spends.into_iter(), &BTreeSet::new(), spender).is_empty());
+    }
+
+    #[test]
+    fn another_scoop_on_our_input_is_a_conflict_and_our_own_is_not() {
+        let pool = Ident::new(&[7]);
+        let confirmed = utxo(1);
+        let (theirs, ours) = ([0xBB; 32], [0xCC; 32]);
+        let spends = [(&pool, &confirmed)];
+
+        let lost = lost_pools(spends.into_iter(), &BTreeSet::new(), |_| Some(&theirs[..]));
+        assert_eq!(lost.get(&pool), Some(&theirs.to_vec()));
+
+        let own: BTreeSet<Hash<32>> = [Hash::from(ours)].into();
+        assert!(lost_pools(spends.into_iter(), &own, |_| Some(&ours[..])).is_empty());
+    }
 }
 
 #[cfg(test)]

@@ -40,6 +40,8 @@ pub struct InFlightTx {
     pub consumed_orders: Vec<Arc<SundaeV4Order>>,
     /// Predicted pool UTxOs, one per pool in this tx.
     pub predicted_pools: Vec<(Ident, PredictedPoolUtxo)>,
+    /// The pool UTxOs this tx spends, one per pool.
+    pub spent_pools: Vec<(Ident, TransactionInput)>,
     /// Transaction validity upper bound (slot)
     pub ttl: u64,
     /// Hashes of unconfirmed mempool txs this tx chains on (its scooped
@@ -85,6 +87,11 @@ impl ChainTracker {
         for ident in &tx.pool_idents {
             self.chains.entry(ident.clone()).or_default().push(tx.clone());
         }
+    }
+
+    /// Every pool UTxO an in-flight tx spends, with its pool.
+    pub fn in_flight_pool_spends(&self) -> impl Iterator<Item = (&Ident, &TransactionInput)> {
+        self.chains.values().flatten().flat_map(|tx| tx.spent_pools.iter().map(|(i, s)| (i, s)))
     }
 
     /// Get the latest predicted pool state for a given pool, if we have
@@ -432,6 +439,7 @@ mod tests {
             provisional_parents: BTreeSet::new(),
             consumed_wallet_inputs: vec![],
             predicted_wallet: vec![],
+            spent_pools: vec![],
         }
     }
 
@@ -466,6 +474,7 @@ mod tests {
             provisional_parents: BTreeSet::new(),
             consumed_wallet_inputs: vec![],
             predicted_wallet: vec![],
+            spent_pools: vec![],
         }
     }
 

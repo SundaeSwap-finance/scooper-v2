@@ -137,16 +137,14 @@ pub struct ProvisionalOrder {
     pub gone: bool,
 }
 
-/// A pool state predicted by a FOREIGN unconfirmed tx (someone else's scoop
-/// observed in the mempool). Dispatch chains on it instead of racing the
-/// stale on-chain UTxO.
+/// A pool state predicted by an unconfirmed scoop in the node's mempool:
+/// ours or anyone's. Each one is a link from the pool UTxO it spends to the
+/// pool UTxO it creates; dispatch builds on the tip of those links instead
+/// of racing a UTxO that the mempool already spends.
 #[derive(Clone)]
 pub struct ForeignPoolPrediction {
     pub pool: Arc<crate::sundaev4::SundaeV4Pool>,
     pub source_tx: Vec<u8>,
-    /// The pool UTxO the foreign tx spent — used to detect conflicts with
-    /// our own in-flight chains and to order chained predictions.
-    pub spent_input: crate::cardano_types::TransactionInput,
     pub gone: bool,
 }
 
@@ -156,7 +154,8 @@ pub struct ForeignPoolPrediction {
 struct TxEffects {
     created_orders: Vec<crate::cardano_types::TransactionInput>,
     spent_orders: Vec<crate::cardano_types::TransactionInput>,
-    predicted_pools: Vec<crate::sundaev3::Ident>,
+    /// The pool UTxOs this tx spends: the keys of its links in `pools`.
+    predicted_pools: Vec<crate::cardano_types::TransactionInput>,
     /// True once the node's mempool no longer holds this tx. Mirrors the
     /// per-order/per-pool `gone` flags so a spend mark can be checked the
     /// same way — see [`ProvisionalState::spent_inputs`].
@@ -172,10 +171,10 @@ pub struct ProvisionalState {
     /// Order inputs spent by some unconfirmed tx (cancellation, or a scoop —
     /// ours or a competitor's), keyed by order input → spender tx hash.
     spent: BTreeMap<crate::cardano_types::TransactionInput, Vec<u8>>,
-    /// Latest predicted pool state per ident from mempool pool spends
-    /// (includes our own scoops; the scooper filters those out against its
-    /// in-flight set — its own chain tracker is authoritative for them).
-    pools: BTreeMap<crate::sundaev3::Ident, ForeignPoolPrediction>,
+    /// Pool links from mempool scoops (ours too), keyed by the pool UTxO
+    /// each one spends. The node's mempool is consistent, so at most one
+    /// live tx spends a given UTxO.
+    pools: BTreeMap<crate::cardano_types::TransactionInput, ForeignPoolPrediction>,
     by_tx: BTreeMap<Vec<u8>, TxEffects>,
 }
 
@@ -216,16 +215,13 @@ impl ProvisionalState {
             effects.spent_orders.push(input.clone());
             self.spent.insert(input, tx_hash.clone());
         }
-        for (ident, pool, spent_input) in pool_predictions {
-            effects.predicted_pools.push(ident.clone());
-            // Last writer wins: mempool snapshots arrive in chain order, so
-            // the newest prediction is the tip of that pool's mempool chain.
+        for (_ident, pool, spent_input) in pool_predictions {
+            effects.predicted_pools.push(spent_input.clone());
             self.pools.insert(
-                ident,
+                spent_input,
                 ForeignPoolPrediction {
                     pool,
                     source_tx: tx_hash.clone(),
-                    spent_input,
                     gone: false,
                 },
             );
@@ -252,8 +248,8 @@ impl ProvisionalState {
                 p.gone = gone;
             }
         }
-        for ident in &effects.predicted_pools {
-            if let Some(fp) = pools.get_mut(ident)
+        for spent in &effects.predicted_pools {
+            if let Some(fp) = pools.get_mut(spent)
                 && fp.source_tx.as_slice() == tx_hash
             {
                 fp.gone = gone;
@@ -276,9 +272,9 @@ impl ProvisionalState {
                 self.spent.remove(input);
             }
         }
-        for ident in &effects.predicted_pools {
-            if self.pools.get(ident).map(|fp| fp.source_tx.as_slice()) == Some(tx_hash) {
-                self.pools.remove(ident);
+        for spent in &effects.predicted_pools {
+            if self.pools.get(spent).map(|fp| fp.source_tx.as_slice()) == Some(tx_hash) {
+                self.pools.remove(spent);
             }
         }
         effects.created_orders
@@ -330,13 +326,36 @@ impl ProvisionalState {
         self.orders.keys().map(|i| (i.0.transaction_id.as_ref().to_vec(), i.0.index)).collect()
     }
 
-    /// Live (not-gone) foreign pool predictions.
-    pub fn foreign_pools(&self) -> Vec<(crate::sundaev3::Ident, ForeignPoolPrediction)> {
-        self.pools
-            .iter()
-            .filter(|(_, fp)| !fp.gone)
-            .map(|(i, fp)| (i.clone(), fp.clone()))
-            .collect()
+    /// Live (not-gone) pool links.
+    pub fn live_pool_links(&self) -> impl Iterator<Item = &ForeignPoolPrediction> {
+        self.pools.values().filter(|fp| !fp.gone)
+    }
+
+    /// The live mempool tx that spends this pool UTxO, if any.
+    pub fn pool_spender(&self, input: &crate::cardano_types::TransactionInput) -> Option<&[u8]> {
+        self.pools.get(input).filter(|fp| !fp.gone).map(|fp| fp.source_tx.as_slice())
+    }
+
+    /// The tip of the mempool chain that starts at pool UTxO `from`: follow
+    /// each live tx that spends the current UTxO to the UTxO it creates.
+    /// None when no live tx spends `from`. Each step is one map lookup; the
+    /// walk cannot take more steps than there are links.
+    pub fn pool_tip(
+        &self,
+        from: &crate::cardano_types::TransactionInput,
+    ) -> Option<&ForeignPoolPrediction> {
+        let mut tip = None;
+        let mut at = from;
+        for _ in 0..self.pools.len() {
+            match self.pools.get(at).filter(|fp| !fp.gone) {
+                Some(fp) => {
+                    tip = Some(fp);
+                    at = &fp.pool.input;
+                }
+                None => break,
+            }
+        }
+        tip
     }
 
     pub fn counts(&self) -> (usize, usize) {
@@ -683,7 +702,12 @@ async fn watch_mempool(
         // exists in the mempool (e.g. a cancellation racing us) still
         // classifies as an order spend.
         let mut new_events: Vec<IndexEvent> = Vec::new();
-        let (known_order_inputs, known_pool_inputs, tip_slot) = {
+        //
+        // The pool view is per snapshot too, but the loop below extends it
+        // with each scoop it reads: the node lists a parent before its
+        // child, so a chain of scoops on one pool resolves link by link in
+        // one pass. `pool_context` holds each pool's current tip.
+        let (known_order_inputs, mut known_pool_inputs, mut pool_context, tip_slot) = {
             let state = v4_state.lock().await;
             let latest = state.latest();
             let mut orders: BTreeSet<(Vec<u8>, u64)> = latest
@@ -696,21 +720,39 @@ async fn watch_mempool(
                 .values()
                 .map(|p| (p.input.0.transaction_id.as_ref().to_vec(), p.input.0.index))
                 .collect();
+            let mut context: BTreeMap<
+                crate::sundaev3::Ident,
+                (
+                    crate::cardano_types::TransactionInput,
+                    Arc<crate::sundaev4::SundaeV4Pool>,
+                ),
+            > = latest
+                .pools
+                .iter()
+                .map(|(i, pl)| (i.clone(), (pl.input.clone(), pl.clone())))
+                .collect();
             if let Some(p) = provisional {
                 let prov = p.lock().unwrap();
                 orders.extend(prov.order_inputs());
-                // Foreign predicted pool UTxOs: spends of them are chain
-                // links we want to classify as pool spends too.
-                for (_, fp) in prov.foreign_pools() {
+                // Pool UTxOs that mempool scoops create: spends of them are
+                // chain links, so they classify as pool spends too.
+                for fp in prov.live_pool_links() {
                     pools.insert((
                         fp.pool.input.0.transaction_id.as_ref().to_vec(),
                         fp.pool.input.0.index,
                     ));
                 }
+                for (input, pool) in context.values_mut() {
+                    if let Some(tip) = prov.pool_tip(input) {
+                        *input = tip.pool.input.clone();
+                        *pool = tip.pool.clone();
+                    }
+                }
             }
             (
                 orders,
                 pools,
+                context,
                 latest.network_tip_slot.unwrap_or(latest.tip_slot),
             )
         };
@@ -777,28 +819,16 @@ async fn watch_mempool(
                     Vec::new()
                 };
                 let pool_predictions = if class.pool_spends > 0 {
-                    // Context: confirmed pools overlaid with existing
-                    // provisional predictions, so chains of foreign scoops
-                    // resolve link by link.
-                    let mut context: BTreeMap<
-                        crate::sundaev3::Ident,
-                        (
-                            crate::cardano_types::TransactionInput,
-                            Arc<crate::sundaev4::SundaeV4Pool>,
-                        ),
-                    > = {
-                        let state = v4_state.lock().await;
-                        let latest = state.latest();
-                        latest
-                            .pools
-                            .iter()
-                            .map(|(i, pl)| (i.clone(), (pl.input.clone(), pl.clone())))
-                            .collect()
-                    };
-                    for (ident, fp) in p.lock().unwrap().foreign_pools() {
-                        context.insert(ident, (fp.pool.input.clone(), fp.pool.clone()));
+                    let predicted = pool_predictions_from_tx(&tx, watch, &pool_context, tip_slot);
+                    // This scoop's outputs are the tips its children spend.
+                    for (ident, pool, _) in &predicted {
+                        known_pool_inputs.insert((
+                            pool.input.0.transaction_id.as_ref().to_vec(),
+                            pool.input.0.index,
+                        ));
+                        pool_context.insert(ident.clone(), (pool.input.clone(), pool.clone()));
                     }
-                    pool_predictions_from_tx(&tx, watch, &context, tip_slot)
+                    predicted
                 } else {
                     Vec::new()
                 };
@@ -1160,34 +1190,45 @@ mod tests {
             vec![],
             vec![(ident.clone(), predicted, base_input.clone())],
         );
-        let live = state.foreign_pools();
-        assert_eq!(live.len(), 1);
-        assert_eq!(live[0].0, ident);
-        assert_eq!(live[0].1.spent_input, base_input);
+        let first = state.pool_tip(&base_input).expect("one link");
+        assert_eq!(first.source_tx, foreign_tx);
+        assert_eq!(state.pool_spender(&base_input), Some(foreign_tx.as_slice()));
 
-        // A second foreign tx chains on the first: last writer wins.
+        // Two more scoops chain on the first: the walk from the confirmed
+        // UTxO reaches the last, and a walk from the middle does too.
+        let mid_input = first.pool.input.clone();
         let foreign_tx2 = vec![0xF1; 32];
-        let tip_input = live[0].1.pool.input.clone();
         state.note_tx(
             foreign_tx2.clone(),
             vec![],
             vec![],
-            vec![(ident.clone(), dummy_pool(&ident, 0xF1), tip_input.clone())],
+            vec![(ident.clone(), dummy_pool(&ident, 0xF1), mid_input.clone())],
         );
-        let live = state.foreign_pools();
-        assert_eq!(live.len(), 1);
-        assert_eq!(live[0].1.source_tx, foreign_tx2);
-        assert_eq!(live[0].1.spent_input, tip_input);
+        let tip2_input = state.pool_tip(&base_input).unwrap().pool.input.clone();
+        let foreign_tx3 = vec![0xF2; 32];
+        state.note_tx(
+            foreign_tx3.clone(),
+            vec![],
+            vec![],
+            vec![(ident.clone(), dummy_pool(&ident, 0xF2), tip2_input.clone())],
+        );
+        assert_eq!(state.pool_tip(&base_input).unwrap().source_tx, foreign_tx3);
+        assert_eq!(state.pool_tip(&mid_input).unwrap().source_tx, foreign_tx3);
+        assert_eq!(state.live_pool_links().count(), 3);
 
-        // Tip leaves the mempool → suspended; removal clears it. The first
-        // tx's removal must NOT clear the entry (it's no longer the writer).
-        state.set_gone(&foreign_tx2, true);
-        assert!(state.foreign_pools().is_empty());
+        // The tip leaves the mempool: the walk stops one link earlier.
+        state.set_gone(&foreign_tx3, true);
+        assert_eq!(state.pool_tip(&base_input).unwrap().source_tx, foreign_tx2);
+        assert_eq!(state.pool_spender(&tip2_input), None);
+        state.set_gone(&foreign_tx3, false);
+
+        // The first confirms: the walk from its output still reaches the tip.
         state.remove_tx(&foreign_tx);
-        state.set_gone(&foreign_tx2, false);
-        assert_eq!(state.foreign_pools().len(), 1);
+        assert!(state.pool_tip(&base_input).is_none());
+        assert_eq!(state.pool_tip(&mid_input).unwrap().source_tx, foreign_tx3);
         state.remove_tx(&foreign_tx2);
-        assert!(state.foreign_pools().is_empty());
+        state.remove_tx(&foreign_tx3);
+        assert_eq!(state.live_pool_links().count(), 0);
     }
 
     /// A partial-fill scoop's continuation output is a REAL order-creating
