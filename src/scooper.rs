@@ -907,11 +907,8 @@ impl Scooper {
         // when the builder reports `FundingRequired` (see
         // `build_and_submit_plan`); a scoop whose deductions cover the tx fee
         // exactly spends no wallet UTxO. It must carry enough ada for a
-        // worst-case bump plus the change floor. We pick the smallest UTxO
-        // that clears the threshold to avoid tying up large balances. The
-        // collateral UTxO may also fund (the ledger allows one UTxO as both
-        // a spent input and collateral); other UTxOs are preferred so the
-        // collateral stays unspent for the next scoop.
+        // worst-case bump plus the change floor. See `pick_funding` for the
+        // order of preference.
         const MIN_FUNDING_ADA: u64 = 2_500_000;
         // Funding candidates: confirmed wallet UTxOs not consumed by any
         // in-flight tx, plus — when we can submit through the local node —
@@ -924,29 +921,31 @@ impl Scooper {
         } else {
             Default::default()
         };
-        let funding = v4_state
-            .wallet_utxos
-            .iter()
-            .filter(|(i, _)| !consumed_wallet.contains(i))
-            .map(|(i, v)| (i, v, false))
-            .chain(predicted_wallet.iter().map(|(i, v)| (i, v, true)))
-            .filter(|(_, v, _)| {
-                use num_traits::ToPrimitive;
-                v.get(&ada_asset).unwrap().to_u64().unwrap_or(0) >= MIN_FUNDING_ADA
-            })
-            .min_by_key(|(i, v, is_predicted)| {
-                use num_traits::ToPrimitive;
-                // Prefer confirmed UTxOs, then UTxOs other than the
-                // collateral, then the smallest.
-                (
-                    *is_predicted,
-                    *i == &collateral_input,
-                    v.get(&ada_asset).unwrap().to_u64().unwrap_or(0),
-                )
+        let lovelace = |v: &crate::cardano_types::Value| {
+            use num_traits::ToPrimitive;
+            v.get(&ada_asset).unwrap().to_u64().unwrap_or(0)
+        };
+        let funding_candidates: Vec<(&TransactionInput, &crate::cardano_types::Value, bool)> =
+            v4_state
+                .wallet_utxos
+                .iter()
+                .filter(|(i, _)| !consumed_wallet.contains(i))
+                .map(|(i, v)| (i, v, false))
+                .chain(predicted_wallet.iter().map(|(i, v)| (i, v, true)))
+                .collect();
+        let funding = pick_funding(
+            funding_candidates.iter().map(|(i, v, p)| (*i, lovelace(v), *p)),
+            &collateral_input,
+            MIN_FUNDING_ADA,
+        );
+        let funding_is_predicted = funding.map(|(_, p)| p).unwrap_or(false);
+        let funding_owned: Option<(TransactionInput, crate::cardano_types::Value)> = funding
+            .and_then(|(input, _)| {
+                funding_candidates
+                    .iter()
+                    .find(|(i, _, _)| *i == input)
+                    .map(|(i, v, _)| ((*i).clone(), (*v).clone()))
             });
-        let funding_is_predicted = funding.map(|(_, _, p)| p).unwrap_or(false);
-        let funding_owned: Option<(TransactionInput, crate::cardano_types::Value)> =
-            funding.map(|(i, v, _)| (i.clone(), v.clone()));
         if funding_owned.is_none() {
             // Unreachable while the collateral qualifies (its floor is above
             // MIN_FUNDING_ADA). Kept as a guard: the batch search builds with
@@ -4044,6 +4043,72 @@ enum OrderInvalidReason {
     NoPools,
     ValueError(ValueError),
     PoolErrors(BTreeMap<Ident, PoolError>),
+}
+
+/// Picks the wallet UTxO that funds a scoop. Each candidate is
+/// (input, lovelace, is_predicted); a predicted candidate is the change
+/// output of an in-flight tx. The function ignores a candidate under
+/// `min_ada`. Of the rest, it prefers:
+///
+/// 1. a UTxO other than the collateral. Collateral is not spent when the
+///    scripts pass, so every scoop can name the same collateral UTxO. A
+///    scoop that spends it as funding removes it until that scoop confirms.
+///    Under a deep in-flight chain, this spent every large wallet UTxO in
+///    turn, and the scooper stopped with no collateral.
+/// 2. a confirmed UTxO before a predicted one.
+/// 3. the smallest, so that large balances stay free.
+fn pick_funding<'a, I: PartialEq + 'a>(
+    candidates: impl IntoIterator<Item = (&'a I, u64, bool)>,
+    collateral: &I,
+    min_ada: u64,
+) -> Option<(&'a I, bool)> {
+    candidates
+        .into_iter()
+        .filter(|(_, ada, _)| *ada >= min_ada)
+        .min_by_key(|(input, ada, is_predicted)| (*input == collateral, *is_predicted, *ada))
+        .map(|(input, _, is_predicted)| (input, is_predicted))
+}
+
+#[cfg(test)]
+mod pick_funding_tests {
+    use super::pick_funding;
+
+    const MIN: u64 = 2_500_000;
+
+    #[test]
+    fn a_predicted_change_output_funds_before_the_collateral() {
+        let (collateral, change) = ("collateral", "change");
+        let candidates = [(&collateral, 20_000_000, false), (&change, 5_000_000, true)];
+        assert_eq!(
+            pick_funding(candidates, &collateral, MIN),
+            Some((&change, true))
+        );
+    }
+
+    #[test]
+    fn the_collateral_funds_only_when_nothing_else_qualifies() {
+        let (collateral, dust) = ("collateral", "dust");
+        let candidates = [(&collateral, 20_000_000, false), (&dust, 1_000_000, false)];
+        assert_eq!(
+            pick_funding(candidates, &collateral, MIN),
+            Some((&collateral, false))
+        );
+    }
+
+    #[test]
+    fn a_confirmed_utxo_funds_before_a_predicted_one_then_the_smallest() {
+        let (collateral, big, small, change) = ("collateral", "big", "small", "change");
+        let candidates = [
+            (&collateral, 20_000_000, false),
+            (&change, 3_000_000, true),
+            (&big, 9_000_000, false),
+            (&small, 4_000_000, false),
+        ];
+        assert_eq!(
+            pick_funding(candidates, &collateral, MIN),
+            Some((&small, false))
+        );
+    }
 }
 
 #[cfg(test)]
