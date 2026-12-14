@@ -91,11 +91,31 @@ pub struct PerformanceConfig {
     /// The most transaction bytes an extension holds. Absent under Praos,
     /// where no block proposes one.
     pub extension_capacity_bytes: Option<u64>,
+    /// The most script memory a block's own body holds: `maxBlockExUnits`.
+    #[serde(default = "default_body_capacity_mem")]
+    pub body_capacity_mem: u64,
+    /// The most script CPU steps a block's own body holds.
+    #[serde(default = "default_body_capacity_steps")]
+    pub body_capacity_steps: u64,
+    /// The most script memory an extension holds: `leiosMaxEbExMem`.
+    pub extension_capacity_mem: Option<u64>,
+    /// The most script CPU steps an extension holds: `leiosMaxEbExSteps`.
+    pub extension_capacity_steps: Option<u64>,
 }
 
 /// `maxBlockBodySize` on mainnet, preview and musashi.
 fn default_body_capacity() -> u64 {
     90_112
+}
+
+/// `maxBlockExUnits.memory` on musashi.
+fn default_body_capacity_mem() -> u64 {
+    72_000_000
+}
+
+/// `maxBlockExUnits.steps` on musashi.
+fn default_body_capacity_steps() -> u64 {
+    20_000_000_000
 }
 
 // ── Event shapes ───────────────────────────────────────────────────────────
@@ -131,6 +151,15 @@ pub struct PerfBlock {
     pub proposed_tx_count: u64,
     /// The bytes of every transaction the block seals.
     pub bytes: u64,
+    /// The script memory of every transaction the block seals.
+    pub mem: u64,
+    /// The script CPU steps of every transaction the block seals.
+    pub steps: u64,
+    /// Of those, the bytes, memory and steps of the block's own body. The
+    /// rest is the extension it certifies.
+    pub body_bytes: u64,
+    pub body_mem: u64,
+    pub body_steps: u64,
     /// The fees of every transaction the block seals, in lovelace.
     pub fees: u64,
 }
@@ -199,11 +228,16 @@ pub enum PerfEvent {
         id: String,
         at: u64,
     },
-    /// How many transaction bytes a block can seal: its own body, and the
-    /// extension it certifies (0 under Praos).
+    /// How much a block can seal: its own body, and the extension it
+    /// certifies (0 under Praos), in transaction bytes, script memory and
+    /// script CPU steps. A memory or steps limit of 0 is not known.
     Limits {
         body_bytes: u64,
         extension_bytes: u64,
+        body_mem: u64,
+        body_steps: u64,
+        extension_mem: u64,
+        extension_steps: u64,
     },
     /// Transactions in the node's mempool that create no Sundae order:
     /// how many, and the spread of their weights ([`weight_of`]) as
@@ -236,6 +270,9 @@ pub struct ObservedTx {
     pub id: Hash<32>,
     pub orders: Vec<OrderSummary>,
     pub bytes: u64,
+    /// Script memory and CPU steps, over every redeemer it carries.
+    pub mem: u64,
+    pub steps: u64,
     /// In lovelace.
     pub fee: u64,
 }
@@ -362,6 +399,15 @@ pub const WEIGHT_QUANTILES: usize = 16;
 /// largest of its share of the size, memory and CPU-step limits. `bytes` is
 /// its encoded size. The page draws a heavier transaction as a larger dot.
 pub fn weight_of(tx: &MultiEraTx, bytes: usize) -> u16 {
+    let (mem, steps) = ex_units_of(tx);
+    let share =
+        (bytes as f64 / MAX_TX_BYTES).max(mem as f64 / MAX_TX_MEM).max(steps as f64 / MAX_TX_STEPS);
+    (share.clamp(0.0, 1.0) * 1000.0).round() as u16
+}
+
+/// The script memory and CPU steps `tx` declares, over every redeemer of
+/// every body it carries.
+pub fn ex_units_of(tx: &MultiEraTx) -> (u64, u64) {
     let (mut mem, mut steps) = (0u64, 0u64);
     let subs = tx.sub_transactions();
     for body in std::iter::once(tx).chain(subs.iter()) {
@@ -371,9 +417,7 @@ pub fn weight_of(tx: &MultiEraTx, bytes: usize) -> u16 {
             steps += units.steps;
         }
     }
-    let share =
-        (bytes as f64 / MAX_TX_BYTES).max(mem as f64 / MAX_TX_MEM).max(steps as f64 / MAX_TX_STEPS);
-    (share.clamp(0.0, 1.0) * 1000.0).round() as u16
+    (mem, steps)
 }
 
 /// Split a transaction's weight evenly over the orders it creates.
@@ -430,10 +474,13 @@ pub fn observe_block(
         .iter()
         .map(|tx| {
             let bytes = tx.encode().len();
+            let (mem, steps) = ex_units_of(tx);
             ObservedTx {
                 id: tx.hash(),
                 orders: orders_of(tx, watch, slot, bytes),
                 bytes: bytes as u64,
+                mem,
+                steps,
                 fee: tx.fee().unwrap_or(0),
             }
         })
@@ -441,10 +488,13 @@ pub fn observe_block(
     let mut endorsed = Vec::with_capacity(raw.endorsed_txs.len());
     for bytes in &raw.endorsed_txs {
         let tx = decode_tx(bytes)?;
+        let (mem, steps) = ex_units_of(&tx);
         endorsed.push(ObservedTx {
             id: tx.hash(),
             orders: orders_of(&tx, watch, slot, bytes.len()),
             bytes: bytes.len() as u64,
+            mem,
+            steps,
             fee: tx.fee().unwrap_or(0),
         });
     }
@@ -595,6 +645,8 @@ pub struct PerfHub {
 const MEMPOOL_EVERY_MS: u64 = 500;
 
 impl PerfHub {
+    /// A hub for blocks of these byte limits; see [`PerfHub::with_ex_units`]
+    /// for the script limits.
     pub fn new(body_bytes: u64, extension_bytes: u64) -> Self {
         let (batches, _) = broadcast::channel(CHANNEL_CAPACITY);
         Self {
@@ -604,8 +656,34 @@ impl PerfHub {
             limits: PerfEvent::Limits {
                 body_bytes,
                 extension_bytes,
+                body_mem: 0,
+                body_steps: 0,
+                extension_mem: 0,
+                extension_steps: 0,
             },
         }
+    }
+
+    /// The script memory and CPU-step limits of a block's body and of its
+    /// extension.
+    pub fn with_ex_units(
+        mut self,
+        body_mem: u64,
+        body_steps: u64,
+        extension_mem: u64,
+        extension_steps: u64,
+    ) -> Self {
+        if let PerfEvent::Limits {
+            body_mem: bm,
+            body_steps: bs,
+            extension_mem: em,
+            extension_steps: es,
+            ..
+        } = &mut self.limits
+        {
+            (*bm, *bs, *em, *es) = (body_mem, body_steps, extension_mem, extension_steps);
+        }
+        self
     }
 
     /// The mempool now holds `txs`: each transaction with its weight
@@ -753,6 +831,11 @@ impl PerfHub {
             time: obs.time,
             tx_count: obs.body.len() as u64 + certified,
             bytes: obs.body.iter().chain(&obs.endorsed).map(|tx| tx.bytes).sum(),
+            mem: obs.body.iter().chain(&obs.endorsed).map(|tx| tx.mem).sum(),
+            steps: obs.body.iter().chain(&obs.endorsed).map(|tx| tx.steps).sum(),
+            body_bytes: obs.body.iter().map(|tx| tx.bytes).sum(),
+            body_mem: obs.body.iter().map(|tx| tx.mem).sum(),
+            body_steps: obs.body.iter().map(|tx| tx.steps).sum(),
             fees: obs.body.iter().chain(&obs.endorsed).map(|tx| tx.fee).sum(),
             body_tx_count: obs.body.len() as u64,
             certified_tx_count: certified,
@@ -1200,6 +1283,8 @@ mod tests {
             id: hash(n),
             orders: orders.iter().map(|id| order(id)).collect(),
             bytes: 300,
+            mem: 0,
+            steps: 0,
             fee: 170_000,
         }
     }
@@ -1323,7 +1408,7 @@ mod tests {
 
     #[test]
     fn a_new_subscriber_gets_the_blocks_then_the_order_events() {
-        let hub = PerfHub::new(90_112, 0);
+        let hub = PerfHub::new(90_112, 0).with_ex_units(72_000_000, 20_000_000_000, 0, 0);
         hub.block(block(1, vec![tx(6, &["cc#0"])], vec![]));
         let (snapshot, _) = hub.subscribe();
         let parsed: Vec<serde_json::Value> = serde_json::from_str(&snapshot).unwrap();
@@ -1332,6 +1417,9 @@ mod tests {
             ["limits", "block", "orderSeen", "orderSealed"]
         );
         assert_eq!(parsed[0]["bodyBytes"], 90_112);
+        assert_eq!(parsed[0]["bodyMem"], 72_000_000);
+        assert_eq!(parsed[0]["bodySteps"], 20_000_000_000u64);
+        assert_eq!(parsed[0]["extensionMem"], 0);
         assert_eq!(parsed[1]["block"]["bytes"], 300);
         assert_eq!(parsed[1]["block"]["fees"], 170_000);
     }
@@ -1379,6 +1467,8 @@ mod tests {
                     id: hash(7),
                     orders: vec![scoop("77")],
                     bytes: 900,
+                    mem: 4_000_000,
+                    steps: 1_500_000_000,
                     fee: 400_000,
                 }],
                 vec![],
@@ -1393,6 +1483,11 @@ mod tests {
         // The scoop's own transaction is not among the others.
         assert_eq!(all[1]["count"], 5);
         assert_eq!(all[0]["weight"], 900);
+        // The block carries the scoop's script units, all in its own body.
+        assert_eq!(all[2]["block"]["mem"], 4_000_000);
+        assert_eq!(all[2]["block"]["steps"], 1_500_000_000u64);
+        assert_eq!(all[2]["block"]["bodyBytes"], 900);
+        assert_eq!(all[2]["block"]["bodyMem"], 4_000_000);
         assert_eq!(all[3]["id"], "77");
         // An order's event has no kind.
         hub.mempool_tx(hash(8), b"order", &[order("88#0")]);

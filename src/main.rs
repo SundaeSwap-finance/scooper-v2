@@ -231,10 +231,18 @@ async fn run() -> Result<()> {
                     .map(|e| crate::sundaev4::ConstraintHashes::from_scripts(&e.module_scripts))
                     .unwrap_or_default(),
             });
-            let hub = Arc::new(performance::PerfHub::new(
-                perf_cfg.body_capacity_bytes,
-                perf_cfg.extension_capacity_bytes.unwrap_or(0),
-            ));
+            let hub = Arc::new(
+                performance::PerfHub::new(
+                    perf_cfg.body_capacity_bytes,
+                    perf_cfg.extension_capacity_bytes.unwrap_or(0),
+                )
+                .with_ex_units(
+                    perf_cfg.body_capacity_mem,
+                    perf_cfg.body_capacity_steps,
+                    perf_cfg.extension_capacity_mem.unwrap_or(0),
+                    perf_cfg.extension_capacity_steps.unwrap_or(0),
+                ),
+            );
             match (&perf_cfg.extension_peer, perf_cfg.network_magic) {
                 (Some(peer), Some(magic)) => {
                     tokio::spawn(performance::run_extension_fetcher(
