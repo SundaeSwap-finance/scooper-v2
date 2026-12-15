@@ -756,6 +756,9 @@ async fn watch_mempool(
         let mut weights: Vec<(pallas_crypto::hash::Hash<32>, u16)> = Vec::new();
         // Each transaction's encoding, for the feed's lookup by hash.
         let mut raws = std::collections::HashMap::new();
+        // Transactions not measured before, to measure the extensions that
+        // propose them.
+        let mut units = Vec::new();
         while let Some((era, body)) = monitor.query_next_tx().await? {
             let raw: &[u8] = body.0.as_ref();
             let tx = match decode_mempool_tx(era, raw) {
@@ -767,9 +770,18 @@ async fn watch_mempool(
             };
             let hash = tx.hash().to_vec();
             current.insert(hash.clone());
-            if perf.is_some() {
+            if let Some(perf) = perf {
                 weights.push((tx.hash(), crate::performance::weight_of(&tx, raw.len())));
                 raws.insert(tx.hash(), hyper::body::Bytes::copy_from_slice(raw));
+                if perf.needs_units(&tx.hash()) {
+                    let (mem, steps) = crate::performance::ex_units_of(&tx);
+                    units.push((
+                        tx.hash(),
+                        crate::performance::extension_key(raw),
+                        mem,
+                        steps,
+                    ));
+                }
             }
             if in_mempool.contains(&hash) {
                 // Re-appeared after a brief absence: resume dispatchability.
@@ -890,6 +902,7 @@ async fn watch_mempool(
         if let Some(perf) = perf {
             perf.mempool_size(&weights);
             perf.mempool_txs(raws);
+            perf.add_units(units);
         }
 
         // Anything we knew that the fresh snapshot no longer contains was

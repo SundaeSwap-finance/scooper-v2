@@ -71,6 +71,11 @@ const KEPT_EXTENSIONS: usize = 3;
 /// the block that proposed them: the node offers an extension as soon as it
 /// holds it, which can be before acropolis publishes the block.
 const MAX_EARLY: usize = 8;
+/// Transactions whose script units the feed remembers, by extension key, to
+/// measure the extensions that propose them.
+const MAX_UNITS: usize = 100_000;
+/// Extensions whose transactions the peer offered, newest last.
+const MAX_OFFERED: usize = 16;
 
 /// Where the hub's batches go: one JSON array of events each.
 const CHANNEL_CAPACITY: usize = 1024;
@@ -149,6 +154,20 @@ pub struct PerfBlock {
     /// Transactions in the extension this block proposes. 0 for none, and
     /// until the feed learns the count.
     pub proposed_tx_count: u64,
+    /// The bytes of the extension this block proposes: the sum of the sizes
+    /// its body lists. Absent until the feed fetches it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposed_bytes: Option<u64>,
+    /// The script memory and CPU steps its transactions declare. Exact when
+    /// `proposed_unread` is 0; until then, the sum over the others.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposed_mem: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposed_steps: Option<u64>,
+    /// How many of its transactions the feed has not read yet: they are not
+    /// in `proposed_mem` and `proposed_steps`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub proposed_unread: u64,
     /// The bytes of every transaction the block seals.
     pub bytes: u64,
     /// The script memory of every transaction the block seals.
@@ -162,6 +181,10 @@ pub struct PerfBlock {
     pub body_steps: u64,
     /// The fees of every transaction the block seals, in lovelace.
     pub fees: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -515,6 +538,17 @@ fn now_ms() -> u64 {
 
 // ── The hub ────────────────────────────────────────────────────────────────
 
+/// What the feed still has to read to measure a proposed extension.
+#[derive(Debug)]
+struct Measure {
+    hash: Hash<32>,
+    /// Transactions not measured yet: their place in the extension, and key.
+    unread: Vec<(usize, Hash<32>)>,
+    /// The keys asked of the peer, in the order asked. Empty when no request
+    /// is out.
+    asked: Vec<Hash<32>>,
+}
+
 /// An order transaction not yet sealed.
 #[derive(Debug)]
 struct Pending {
@@ -545,7 +579,17 @@ struct State {
     waiting: VecDeque<(u64, IndexEvent)>,
     /// Fetched extensions whose proposing block the observer has not
     /// reported yet: hash, transaction keys.
-    early: VecDeque<(Hash<32>, Vec<Hash<32>>)>,
+    early: VecDeque<(Hash<32>, Vec<(Hash<32>, u32)>)>,
+    /// Script memory and steps of transactions the feed has read, by
+    /// extension key; the ids read, and both in the order read.
+    units: HashMap<Hash<32>, (u64, u64)>,
+    units_read: HashSet<Hash<32>>,
+    units_order: VecDeque<(Hash<32>, Hash<32>)>,
+    /// What is left to measure of the newest proposed extensions, by
+    /// proposing height.
+    measures: BTreeMap<u64, Measure>,
+    /// Extensions whose transactions the peer offered.
+    offered: VecDeque<Hash<32>>,
     /// Non-Sundae transactions in the mempool, as last sent: how many, when,
     /// and the quantiles of their weights.
     mempool: Option<(u64, u64, Vec<u16>)>,
@@ -554,6 +598,71 @@ struct State {
 }
 
 impl State {
+    /// Remember a transaction's script units, by its extension key.
+    fn note_units(&mut self, id: Hash<32>, key: Hash<32>, mem: u64, steps: u64) {
+        if !self.units_read.insert(id) {
+            return;
+        }
+        self.units.insert(key, (mem, steps));
+        self.units_order.push_back((id, key));
+        while self.units_order.len() > MAX_UNITS {
+            if let Some((id, key)) = self.units_order.pop_front() {
+                self.units_read.remove(&id);
+                self.units.remove(&key);
+            }
+        }
+    }
+
+    /// Add what the feed now knows to the proposals not yet measured.
+    fn measure(&mut self, out: &mut Vec<PerfEvent>) {
+        let heights: Vec<u64> =
+            self.measures.iter().filter(|(_, m)| !m.unread.is_empty()).map(|(h, _)| *h).collect();
+        for height in heights {
+            let (mut mem, mut steps) = (0u64, 0u64);
+            let measure = self.measures.get_mut(&height).expect("listed");
+            let before = measure.unread.len();
+            let units = &self.units;
+            measure.unread.retain(|(_, key)| match units.get(key) {
+                Some((m, s)) => {
+                    mem += m;
+                    steps += s;
+                    false
+                }
+                None => true,
+            });
+            let left = measure.unread.len() as u64;
+            if left as usize == before {
+                continue;
+            }
+            if let Some(block) = self.blocks.iter_mut().rev().find(|b| b.height == height)
+                && block.proposed_bytes.is_some()
+            {
+                block.proposed_mem = Some(block.proposed_mem.unwrap_or(0) + mem);
+                block.proposed_steps = Some(block.proposed_steps.unwrap_or(0) + steps);
+                block.proposed_unread = left;
+                out.push(PerfEvent::Block {
+                    block: block.clone(),
+                });
+            }
+        }
+    }
+
+    /// The places of the extension's transactions to ask the peer for: the
+    /// unmeasured ones, once the peer has offered them and if none are
+    /// asked already.
+    fn asks_for(&mut self, hash: &Hash<32>) -> Vec<usize> {
+        if !self.offered.contains(hash) {
+            return Vec::new();
+        }
+        let Some(measure) =
+            self.measures.values_mut().find(|m| m.hash == *hash && m.asked.is_empty())
+        else {
+            return Vec::new();
+        };
+        measure.asked = measure.unread.iter().map(|(_, key)| *key).collect();
+        measure.unread.iter().map(|(at, _)| *at).collect()
+    }
+
     fn block_at_slot(&self, slot: u64) -> Option<&PerfBlock> {
         self.blocks.iter().rev().find(|b| b.slot == slot)
     }
@@ -811,17 +920,38 @@ impl PerfHub {
         }
 
         let certified = obs.endorsed.len() as u64;
-        // The block before proposed what this one certifies: its count is
-        // now known, if the fetcher did not give it already.
+        // The block before proposed what this one certifies: its count and
+        // measure are now known exactly, whatever the fetcher gave.
         if certified > 0
             && let Some(parent) = state.blocks.back_mut()
             && parent.height + 1 == obs.height
-            && parent.proposed_tx_count == 0
         {
-            parent.proposed_tx_count = certified;
-            out.push(PerfEvent::Block {
-                block: parent.clone(),
-            });
+            let bytes = obs.endorsed.iter().map(|tx| tx.bytes).sum();
+            let mem = obs.endorsed.iter().map(|tx| tx.mem).sum();
+            let steps = obs.endorsed.iter().map(|tx| tx.steps).sum();
+            let mut changed = false;
+            if parent.proposed_tx_count == 0 {
+                parent.proposed_tx_count = certified;
+                changed = true;
+            }
+            if parent.proposed_bytes != Some(bytes)
+                || parent.proposed_mem != Some(mem)
+                || parent.proposed_steps != Some(steps)
+                || parent.proposed_unread != 0
+            {
+                parent.proposed_bytes = Some(bytes);
+                parent.proposed_mem = Some(mem);
+                parent.proposed_steps = Some(steps);
+                parent.proposed_unread = 0;
+                changed = true;
+            }
+            let parent_height = parent.height;
+            if changed {
+                out.push(PerfEvent::Block {
+                    block: parent.clone(),
+                });
+            }
+            state.measures.remove(&parent_height);
         }
 
         let block = PerfBlock {
@@ -841,6 +971,10 @@ impl PerfHub {
             certified_tx_count: certified,
             proposes: obs.proposes.is_some(),
             proposed_tx_count: 0,
+            proposed_bytes: None,
+            proposed_mem: None,
+            proposed_steps: None,
+            proposed_unread: 0,
         };
         state.blocks.push_back(block.clone());
         while state.blocks.len() > MAX_BLOCKS {
@@ -879,14 +1013,15 @@ impl PerfHub {
         if let Some(hash) = obs.proposes {
             state.proposed.insert(hash, obs.height);
             if let Some(at) = state.early.iter().position(|(early, _)| *early == hash)
-                && let Some((_, keys)) = state.early.remove(at)
+                && let Some((_, entries)) = state.early.remove(at)
             {
-                Self::apply_extension(&mut state, obs.height, keys, &mut out);
+                Self::apply_extension(&mut state, obs.height, hash, entries, &mut out);
             }
         }
         let oldest = obs.height.saturating_sub(KEPT_EXTENSIONS as u64);
         state.proposed.retain(|_, height| *height > oldest);
         state.extensions.retain(|height, _| *height > oldest);
+        state.measures.retain(|height, _| *height > oldest);
 
         // Scoops and cancellations that came before their block.
         let (ready, rest): (VecDeque<_>, VecDeque<_>) =
@@ -915,38 +1050,144 @@ impl PerfHub {
         self.publish(&mut state, out);
     }
 
-    /// The fetcher read the body of an extension: its transaction keys.
-    pub fn extension(&self, hash: Hash<32>, keys: Vec<Hash<32>>) {
+    /// The fetcher read the body of an extension: each transaction's key
+    /// and size. Returns the places of the transactions to ask the peer for,
+    /// if any: see [`PerfHub::extension_txs`].
+    pub fn extension(&self, hash: Hash<32>, entries: Vec<(Hash<32>, u32)>) -> Vec<usize> {
         let mut state = self.state.lock().unwrap();
         let Some(&height) = state.proposed.get(&hash) else {
-            state.early.push_back((hash, keys));
+            state.early.push_back((hash, entries));
             while state.early.len() > MAX_EARLY {
                 state.early.pop_front();
             }
-            return;
+            return Vec::new();
         };
         let mut out = Vec::new();
-        Self::apply_extension(&mut state, height, keys, &mut out);
+        Self::apply_extension(&mut state, height, hash, entries, &mut out);
+        let ask = state.asks_for(&hash);
+        self.publish(&mut state, out);
+        ask
+    }
+
+    /// Whether the mempool transaction `id` is still to be measured.
+    pub fn needs_units(&self, id: &Hash<32>) -> bool {
+        !self.state.lock().unwrap().units_read.contains(id)
+    }
+
+    /// The mempool's transactions not measured before: each one's id,
+    /// extension key, script memory and steps.
+    pub fn add_units(&self, txs: Vec<(Hash<32>, Hash<32>, u64, u64)>) {
+        if txs.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        for (id, key, mem, steps) in txs {
+            state.note_units(id, key, mem, steps);
+        }
+        let mut out = Vec::new();
+        state.measure(&mut out);
         self.publish(&mut state, out);
     }
 
-    /// The block at `height` proposes these transactions: its count, and the
-    /// orders among them.
+    /// The peer offers the transactions of extension `hash`. Returns the
+    /// places of those to ask it for, if any.
+    pub fn txs_offered(&self, hash: Hash<32>) -> Vec<usize> {
+        let mut state = self.state.lock().unwrap();
+        if !state.offered.contains(&hash) {
+            state.offered.push_back(hash);
+            while state.offered.len() > MAX_OFFERED {
+                state.offered.pop_front();
+            }
+        }
+        state.asks_for(&hash)
+    }
+
+    /// The peer sent the transactions asked of extension `hash`, in the
+    /// order asked, each in its block form.
+    pub fn extension_txs(&self, hash: Hash<32>, raws: Vec<Vec<u8>>) {
+        let mut state = self.state.lock().unwrap();
+        let Some(measure) = state.measures.values_mut().find(|m| m.hash == hash) else {
+            return;
+        };
+        let asked = std::mem::take(&mut measure.asked);
+        if asked.len() != raws.len() {
+            warn!(
+                asked = asked.len(),
+                sent = raws.len(),
+                "performance: the peer sent other transactions than asked"
+            );
+        }
+        for (key, raw) in asked.into_iter().zip(raws) {
+            let decoded = MultiEraTx::decode_for_era(Era::Dijkstra, &raw)
+                .or_else(|_| MultiEraTx::decode_for_era(Era::Conway, &raw));
+            match decoded {
+                Ok(tx) => {
+                    let (mem, steps) = ex_units_of(&tx);
+                    state.note_units(tx.hash(), key, mem, steps);
+                }
+                Err(e) => debug!("performance: undecodable extension transaction: {e}"),
+            }
+        }
+        let mut out = Vec::new();
+        state.measure(&mut out);
+        self.publish(&mut state, out);
+    }
+
+    /// The block at `height` proposes these transactions: its count, its
+    /// measure as far as the feed knows, and the orders among them.
     fn apply_extension(
         state: &mut State,
         height: u64,
-        keys: Vec<Hash<32>>,
+        hash: Hash<32>,
+        entries: Vec<(Hash<32>, u32)>,
         out: &mut Vec<PerfEvent>,
     ) {
+        let bytes: u64 = entries.iter().map(|(_, size)| u64::from(*size)).sum();
+        let (mut mem, mut steps) = (0u64, 0u64);
+        let mut unread = Vec::new();
+        for (at, (key, _)) in entries.iter().enumerate() {
+            match state.units.get(key) {
+                Some((m, s)) => {
+                    mem += m;
+                    steps += s;
+                }
+                None => unread.push((at, *key)),
+            }
+        }
+        // A block that certified it already gave the exact measure.
+        let certified =
+            state.blocks.iter().any(|b| b.height == height + 1 && b.certified_tx_count > 0);
+        let keys: Vec<Hash<32>> = entries.into_iter().map(|(key, _)| key).collect();
         let Some(block) = state.blocks.iter_mut().rev().find(|b| b.height == height) else {
             return;
         };
         let at = block.time;
+        let mut changed = false;
         if block.proposed_tx_count != keys.len() as u64 {
             block.proposed_tx_count = keys.len() as u64;
+            changed = true;
+        }
+        if !certified {
+            block.proposed_bytes = Some(bytes);
+            block.proposed_mem = Some(mem);
+            block.proposed_steps = Some(steps);
+            block.proposed_unread = unread.len() as u64;
+            changed = true;
+        }
+        if changed {
             out.push(PerfEvent::Block {
                 block: block.clone(),
             });
+        }
+        if !certified && !unread.is_empty() {
+            state.measures.insert(
+                height,
+                Measure {
+                    hash,
+                    unread,
+                    asked: Vec::new(),
+                },
+            );
         }
         for key in &keys {
             if let Some(tx) = state.by_key.get(key)
@@ -1140,6 +1381,7 @@ pub async fn run_extension_fetcher(peer: String, magic: u32, hub: Arc<PerfHub>) 
         InitiatorEvent,
     };
     use pallas_network2::interface::TcpInterface;
+    use pallas_network2::protocol::leiosfetch::Bitmaps;
     use pallas_network2::protocol::{Point, handshake::n2n::VersionTable, leiosfetch, leiosnotify};
     use pallas_network2::{Manager, PeerId};
     use pallas_primitives::dijkstra::EndorserBlock;
@@ -1166,6 +1408,10 @@ pub async fn run_extension_fetcher(peer: String, magic: u32, hub: Arc<PerfHub>) 
         manager.execute(InitiatorCommand::IncludePeer(peer_id.clone()));
         info!(peer, "performance: following offered extensions");
         let mut turn = tokio::time::interval(FETCHER_TURN);
+        let hash_of = |point: &Point| match point {
+            Point::Specific(_, hash) => <[u8; 32]>::try_from(hash.as_slice()).ok().map(Hash::new),
+            _ => None,
+        };
         let ended = loop {
             tokio::select! {
                 _ = turn.tick() => manager.execute(InitiatorCommand::Housekeeping),
@@ -1177,21 +1423,51 @@ pub async fn run_extension_fetcher(peer: String, magic: u32, hub: Arc<PerfHub>) 
                         debug!(?point, "performance: extension offered");
                         manager.execute(InitiatorCommand::FetchEb(peer_id.clone(), point));
                     }
+                    // The peer holds the extension's transactions: ask for
+                    // those the mempool did not show the feed.
+                    Some(InitiatorEvent::EbNotification(
+                        _,
+                        leiosnotify::Notification::BlockTxsOffer(point),
+                    )) => {
+                        let Some(hash) = hash_of(&point) else { continue };
+                        let ask = hub.txs_offered(hash);
+                        if !ask.is_empty() {
+                            debug!(count = ask.len(), "performance: asking for extension transactions");
+                            manager.execute(InitiatorCommand::FetchEbTxs(
+                                peer_id.clone(),
+                                point,
+                                Bitmaps::from_indices(ask),
+                            ));
+                        }
+                    }
                     Some(InitiatorEvent::EbFetched(
                         _,
-                        Point::Specific(_, hash),
+                        point,
                         leiosfetch::Response::Block(body),
                     )) => {
-                        let Ok(hash) = <[u8; 32]>::try_from(hash.as_slice()) else {
-                            continue;
-                        };
+                        let Some(hash) = hash_of(&point) else { continue };
                         match pallas_codec::minicbor::decode::<EndorserBlock>(body.raw_bytes()) {
                             Ok(eb) => {
-                                let keys = eb.iter().map(|(key, _)| *key).collect();
-                                hub.extension(Hash::new(hash), keys);
+                                let entries = eb.iter().map(|(key, size)| (*key, *size)).collect();
+                                let ask = hub.extension(hash, entries);
+                                if !ask.is_empty() {
+                                    manager.execute(InitiatorCommand::FetchEbTxs(
+                                        peer_id.clone(),
+                                        point,
+                                        Bitmaps::from_indices(ask),
+                                    ));
+                                }
                             }
                             Err(e) => warn!("performance: undecodable extension: {e}"),
                         }
+                    }
+                    Some(InitiatorEvent::EbFetched(
+                        _,
+                        point,
+                        leiosfetch::Response::BlockTxs { txs },
+                    )) => {
+                        let Some(hash) = hash_of(&point) else { continue };
+                        hub.extension_txs(hash, txs.iter().map(|tx| tx.raw_bytes().to_vec()).collect());
                     }
                     Some(InitiatorEvent::PeerDisconnected(_, reason)) => break format!("{reason:?}"),
                     _ => {}
@@ -1324,10 +1600,10 @@ mod tests {
 
         hub.mempool_tx(hash(1), raw, &[order("aa#0")]);
         hub.block(block(10, vec![], vec![]));
-        hub.extension(hash(110), vec![key, hash(50)]);
+        hub.extension(hash(110), vec![(key, 300), (hash(50), 300)]);
         // Block 11 comes too soon: it proposes the order again.
         hub.block(block(11, vec![tx(2, &[])], vec![]));
-        hub.extension(hash(111), vec![key]);
+        hub.extension(hash(111), vec![(key, 300)]);
         // Block 12 certifies block 11's extension.
         hub.block(block(12, vec![], vec![tx(1, &["aa#0"])]));
 
@@ -1343,6 +1619,7 @@ mod tests {
                 "block",
                 "orderProposed",
                 "block",
+                "block",
                 "orderSealed",
             ]
         );
@@ -1350,10 +1627,13 @@ mod tests {
         assert_eq!(all[2]["block"]["proposedTxCount"], 2);
         assert_eq!(all[1]["block"]["proposes"], true);
         assert_eq!(all[6]["height"], 11);
-        assert_eq!(all[7]["block"]["certifiedTxCount"], 1);
-        assert_eq!(all[7]["block"]["txCount"], 1);
-        assert_eq!(all[8]["by"], "certificate");
-        assert_eq!(all[8]["height"], 12);
+        // Block 12 certifies block 11's proposal: its measure is now exact.
+        assert_eq!(all[7]["block"]["height"], 11);
+        assert!(all[7]["block"].get("proposedUnread").is_none());
+        assert_eq!(all[8]["block"]["certifiedTxCount"], 1);
+        assert_eq!(all[8]["block"]["txCount"], 1);
+        assert_eq!(all[9]["by"], "certificate");
+        assert_eq!(all[9]["height"], 12);
         assert!(hub.state.lock().unwrap().pending.is_empty());
         assert!(hub.state.lock().unwrap().by_key.is_empty());
     }
@@ -1496,13 +1776,64 @@ mod tests {
     }
 
     #[test]
+    fn a_proposal_is_measured_from_its_body_and_the_mempool() {
+        let hub = PerfHub::new(90_112, 2_000_000);
+        let (_, mut rx) = hub.subscribe();
+        // The mempool showed one of the two transactions: 5 M memory, 2 G steps.
+        hub.add_units(vec![(hash(1), hash(51), 5_000_000, 2_000_000_000)]);
+        hub.block(block(20, vec![], vec![]));
+        let ask = hub.extension(hash(120), vec![(hash(51), 1_200), (hash(52), 800)]);
+        // The peer has not offered the transactions yet: nothing to ask.
+        assert!(ask.is_empty());
+        let all = events(&mut rx);
+        let proposal = &all.last().unwrap()["block"];
+        assert_eq!(proposal["proposedTxCount"], 2);
+        assert_eq!(proposal["proposedBytes"], 2_000);
+        assert_eq!(proposal["proposedMem"], 5_000_000);
+        assert_eq!(proposal["proposedSteps"], 2_000_000_000u64);
+        assert_eq!(proposal["proposedUnread"], 1);
+
+        // Offered: the feed asks for the second, at place 1.
+        assert_eq!(hub.txs_offered(hash(120)), vec![1]);
+        // Asked once only.
+        assert!(hub.txs_offered(hash(120)).is_empty());
+
+        // The mempool shows it after all: the measure is exact.
+        hub.add_units(vec![(hash(2), hash(52), 1_000_000, 500_000_000)]);
+        let all = events(&mut rx);
+        let proposal = &all.last().unwrap()["block"];
+        assert_eq!(proposal["proposedMem"], 6_000_000);
+        assert_eq!(proposal["proposedSteps"], 2_500_000_000u64);
+        assert!(proposal.get("proposedUnread").is_none());
+    }
+
+    #[test]
+    fn a_certificate_sets_the_exact_measure_of_the_proposal() {
+        let hub = PerfHub::new(90_112, 2_000_000);
+        let (_, mut rx) = hub.subscribe();
+        hub.block(block(30, vec![], vec![]));
+        hub.extension(hash(130), vec![(hash(61), 300), (hash(62), 300)]);
+        let mut sealed = tx(4, &[]);
+        sealed.mem = 7;
+        sealed.steps = 9;
+        hub.block(block(31, vec![], vec![sealed, tx(5, &[])]));
+        let all = events(&mut rx);
+        let proposal =
+            all.iter().rev().find(|e| e["type"] == "block" && e["block"]["height"] == 30).unwrap();
+        assert_eq!(proposal["block"]["proposedBytes"], 600);
+        assert_eq!(proposal["block"]["proposedMem"], 7);
+        assert_eq!(proposal["block"]["proposedSteps"], 9);
+        assert!(proposal["block"].get("proposedUnread").is_none());
+    }
+
+    #[test]
     fn an_extension_fetched_before_its_block_waits_for_it() {
         let hub = PerfHub::new(90_112, 0);
         let (_, mut rx) = hub.subscribe();
         let raw = b"order tx".as_slice();
         hub.mempool_tx(hash(1), raw, &[order("dd#0")]);
         // Offered and fetched before acropolis publishes block 7.
-        hub.extension(hash(107), vec![extension_key(raw)]);
+        hub.extension(hash(107), vec![(extension_key(raw), 300)]);
         hub.block(block(7, vec![], vec![]));
         let all = events(&mut rx);
         assert_eq!(
