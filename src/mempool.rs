@@ -80,11 +80,15 @@ pub struct TxClass {
     /// Inputs that match a currently-known pool UTxO (a scoop — ours or a
     /// competitor's).
     pub pool_spends: u32,
+    /// The node admits phase-2 invalid txs relayed by peers: such a tx only
+    /// consumes its collateral, whatever its outputs and inputs say.
+    pub phase_two_valid: bool,
 }
 
 impl TxClass {
     pub fn relevant(&self) -> bool {
-        self.order_creates > 0 || self.order_spends > 0 || self.pool_spends > 0
+        self.phase_two_valid
+            && (self.order_creates > 0 || self.order_spends > 0 || self.pool_spends > 0)
     }
 }
 
@@ -96,7 +100,10 @@ pub fn classify_tx(
     known_order_inputs: &BTreeSet<(Vec<u8>, u64)>,
     known_pool_inputs: &BTreeSet<(Vec<u8>, u64)>,
 ) -> TxClass {
-    let mut class = TxClass::default();
+    let mut class = TxClass {
+        phase_two_valid: tx.is_valid(),
+        ..TxClass::default()
+    };
     for output in tx.outputs() {
         let Ok(address) = output.address() else {
             continue;
@@ -1340,5 +1347,20 @@ mod tests {
         };
         let class = classify_tx(&tx, &other_watch, &BTreeSet::new(), &BTreeSet::new());
         assert!(!class.relevant());
+    }
+
+    #[test]
+    fn a_phase_two_invalid_mempool_tx_is_not_relevant() {
+        use pallas_primitives::conway;
+
+        let (cbor, watch) = partial_fill_scoop_tx();
+        let mut tx: conway::Tx = minicbor::decode(&cbor).expect("tx decodes");
+        let valid = MultiEraTx::decode(&cbor).expect("tx decodes");
+        assert!(classify_tx(&valid, &watch, &BTreeSet::new(), &BTreeSet::new()).relevant());
+
+        tx.success = false;
+        let cbor = minicbor::to_vec(&tx).expect("tx encodes");
+        let invalid = MultiEraTx::decode(&cbor).expect("tx decodes");
+        assert!(!classify_tx(&invalid, &watch, &BTreeSet::new(), &BTreeSet::new()).relevant());
     }
 }
