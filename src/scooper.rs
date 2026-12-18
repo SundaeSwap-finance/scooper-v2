@@ -708,7 +708,7 @@ impl Scooper {
                     self.reported_stale_pools.retain(|(i, _)| i != &id);
                     self.v4_chain_tracker.discard_chain_and_related(&id);
                 }
-                IndexEvent::V4OrderCreated { order } => {
+                IndexEvent::V4OrderCreated { order, .. } => {
                     trace!(slot, order = %order.input, "v4 order created");
                     // No immediate action — batch cycle picks it up
                 }

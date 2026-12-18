@@ -2197,7 +2197,7 @@ fn format_sse_event(event: &IndexEvent) -> (&'static str, String) {
             "v4_pool_removed",
             serde_json::json!({ "id": id.to_string(), "tx_id": tx_id }).to_string(),
         ),
-        IndexEvent::V4OrderCreated { order } => (
+        IndexEvent::V4OrderCreated { order, .. } => (
             "v4_order_created",
             serde_json::json!({ "order": order.input.to_string() }).to_string(),
         ),

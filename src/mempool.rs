@@ -88,8 +88,18 @@ impl TxClass {
     }
 }
 
+/// Visit every body of `tx`: the parent, then each sub-transaction.
+fn for_each_body(tx: &MultiEraTx, mut f: impl FnMut(&MultiEraTx)) {
+    f(tx);
+    for sub in &tx.sub_transactions() {
+        f(sub);
+    }
+}
+
 /// Classify a transaction against the protocol's addresses and the current
-/// known order/pool UTxO sets (each `(tx_hash, index)`).
+/// known order/pool UTxO sets (each `(tx_hash, index)`). Order outputs count
+/// in every body; inputs are read from the parent only: Sundae's scripts are
+/// PlutusV3, which CIP-118 does not run in a sub-transaction.
 pub fn classify_tx(
     tx: &MultiEraTx,
     watch: &ProtocolWatch,
@@ -97,18 +107,20 @@ pub fn classify_tx(
     known_pool_inputs: &BTreeSet<(Vec<u8>, u64)>,
 ) -> TxClass {
     let mut class = TxClass::default();
-    for output in tx.outputs() {
-        let Ok(address) = output.address() else {
-            continue;
-        };
-        let pallas_addresses::Address::Shelley(shelley) = address else {
-            continue;
-        };
-        let payment = shelley.payment().as_hash();
-        if watch.order_script_hashes.iter().any(|h| h == payment) {
-            class.order_creates += 1;
+    for_each_body(tx, |body| {
+        for output in body.outputs() {
+            let Ok(address) = output.address() else {
+                continue;
+            };
+            let pallas_addresses::Address::Shelley(shelley) = address else {
+                continue;
+            };
+            let payment = shelley.payment().as_hash();
+            if watch.order_script_hashes.iter().any(|h| h == payment) {
+                class.order_creates += 1;
+            }
         }
-    }
+    });
     for input in tx.inputs() {
         let key = (input.hash().to_vec(), input.index());
         if known_order_inputs.contains(&key) {
@@ -352,7 +364,27 @@ impl ProvisionalState {
 /// (<https://github.com/SundaeSwap-finance/sundae-v4/blob/main/validators/order.ak>),
 /// so an order with a datum hash cannot be
 /// scooped wherever its datum is posted (the indexer marks it invalid).
+///
+/// Covers the parent body and its sub-transactions; each order is keyed by
+/// the id of the body that produced it.
 pub fn provisional_orders_from_tx(
+    tx: &MultiEraTx,
+    watch: &ProtocolWatch,
+    slot: u64,
+) -> Vec<(
+    crate::cardano_types::TransactionInput,
+    Arc<crate::sundaev4::SundaeV4Order>,
+)> {
+    let mut out = Vec::new();
+    for_each_body(tx, |body| {
+        out.extend(provisional_orders_from_body(body, watch, slot));
+    });
+    out
+}
+
+/// [`provisional_orders_from_tx`] for one body: its outputs, keyed by its
+/// id.
+fn provisional_orders_from_body(
     tx: &MultiEraTx,
     watch: &ProtocolWatch,
     slot: u64,
@@ -532,7 +564,7 @@ pub async fn submit_via_node(
     client.abort().await;
     match result {
         Ok(Response::Accepted) => Ok(()),
-        Ok(Response::Rejected(reason)) => Err(NodeSubmitError::Rejected(hex::encode(&reason.0))),
+        Ok(Response::Rejected(reason)) => Err(NodeSubmitError::Rejected(format!("{reason:?}"))),
         Err(e) => Err(NodeSubmitError::Transport(e.to_string())),
     }
 }
@@ -871,14 +903,12 @@ async fn correlate_confirmations(
                 let mut confirmed: Vec<Vec<u8>> = Vec::new();
                 for event in &batch {
                     match event {
-                        IndexEvent::V4OrderCreated { order } => {
-                            confirmed.push(order.input.0.transaction_id.as_ref().to_vec());
-                        }
                         IndexEvent::V4PoolCreated { pool, .. }
                         | IndexEvent::V4PoolUpdated { pool, .. } => {
                             confirmed.push(pool.input.0.transaction_id.as_ref().to_vec());
                         }
-                        IndexEvent::V4OrderScooped { tx_id, .. }
+                        IndexEvent::V4OrderCreated { tx_id, .. }
+                        | IndexEvent::V4OrderScooped { tx_id, .. }
                         | IndexEvent::V4OrderCancelled { tx_id, .. } => {
                             if let Ok(hash) = hex::decode(tx_id) {
                                 confirmed.push(hash);
@@ -963,6 +993,7 @@ async fn correlate_confirmations(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sundaev4::sub_transaction_tests;
 
     #[test]
     fn provisional_store_lifecycle() {
@@ -1222,15 +1253,16 @@ mod tests {
         let (cbor, watch) = partial_fill_scoop_tx();
         let mut tx: conway::Tx = minicbor::decode(&cbor).expect("tx decodes");
         for output in tx.transaction_body.outputs.iter_mut() {
-            if let conway::PseudoTransactionOutput::PostAlonzo(o) = output
-                && let Some(conway::PseudoDatumOption::Data(d)) = &o.datum_option
+            if let conway::TransactionOutput::PostAlonzo(o) = output
+                && let Some(conway::DatumOption::Data(d)) = o.datum_option.as_deref()
             {
                 let datum = d.0.clone();
                 let hash = pallas_crypto::hash::Hasher::<256>::hash(
                     &minicbor::to_vec(&datum).expect("datum encodes"),
                 );
-                o.datum_option = Some(conway::PseudoDatumOption::Hash(hash));
-                tx.transaction_witness_set.plutus_data = NonEmptySet::from_vec(vec![datum]);
+                o.datum_option = Some(conway::DatumOption::Hash(hash).into());
+                tx.transaction_witness_set.plutus_data =
+                    NonEmptySet::from_vec(vec![datum]).map(Into::into);
             }
         }
         let cbor = minicbor::to_vec(&tx).expect("tx encodes");
@@ -1340,5 +1372,56 @@ mod tests {
         };
         let class = classify_tx(&tx, &other_watch, &BTreeSet::new(), &BTreeSet::new());
         assert!(!class.relevant());
+    }
+
+    /// The fixture's order validator and the basic-order constraint module
+    /// its order datum carries (a one-asset basic swap).
+    fn musashi_watch() -> ProtocolWatch {
+        ProtocolWatch {
+            pool_script_hash: pallas_primitives::Hash::new([0xEE; 28]),
+            order_script_hashes: vec![sub_transaction_tests::ORDER_SCRIPT_HASH.parse().unwrap()],
+            constraint_hashes: crate::sundaev4::ConstraintHashes {
+                basic: vec![
+                    hex::decode("35f429541437c1aba0c170012f6e75eddf36e8c30b326f334961b347")
+                        .unwrap(),
+                ],
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Production mempool path: N2C `LocalTxMonitor` delivers 3-element
+    /// Dijkstra mempool transactions (no trailing `is_valid` bool), which
+    /// `decode_mempool_tx` decodes using the node's hard-fork era index.
+    #[test]
+    fn sub_transaction_effects_are_classified_and_keyed_by_their_own_id() {
+        let mut mempool_raw = sub_transaction_tests::fixture();
+        assert_eq!(mempool_raw[0], 0x84, "fixture is 4-element block form");
+        assert_eq!(
+            mempool_raw.pop(),
+            Some(0xf5),
+            "fixture ends with is_valid = true"
+        );
+        mempool_raw[0] = 0x83;
+        let dijkstra_era = (u16::from(Era::Dijkstra) - 1) as u8;
+        let tx = decode_mempool_tx(dijkstra_era, &mempool_raw).expect("mempool Dijkstra decodes");
+
+        let watch = musashi_watch();
+
+        let class = classify_tx(&tx, &watch, &BTreeSet::new(), &BTreeSet::new());
+        assert_eq!(class.order_creates, 1, "the sub-transaction's order output");
+
+        let parsed = provisional_orders_from_tx(&tx, &watch, 42);
+        assert_eq!(parsed.len(), 1);
+        let (input, order) = &parsed[0];
+        assert_eq!(
+            input.to_string(),
+            format!("{}#0", sub_transaction_tests::SUB_TX_ID)
+        );
+        assert_eq!(&order.input, input);
+        assert!(matches!(
+            order.constraint,
+            crate::sundaev4::Constraint::Swap { .. }
+        ));
     }
 }
