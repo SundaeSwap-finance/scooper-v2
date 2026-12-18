@@ -200,7 +200,7 @@ pub struct ModuleEntry {
 pub struct ModuleRegistry {
     entries: BTreeMap<ScriptHash, ModuleEntry>,
     /// Insertion order, for `ModuleScripts::first_of`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "bench"))]
     order: Vec<ScriptHash>,
 }
 
@@ -246,7 +246,7 @@ impl ModuleRegistry {
                 )
             });
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "bench"))]
         self.order.push(script.hash);
         self.entries.insert(script.hash, ModuleEntry { kind, script });
         Ok(())
@@ -451,7 +451,7 @@ impl ModuleScripts {
     /// The first script of `kind` in insertion order: the main fixture's
     /// script, before any that a test adds. Production code must look up by
     /// the hash a pool or order names instead.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "bench"))]
     pub fn first_of(&self, kind: ModuleKind) -> Option<&ScriptRefInfo> {
         self.modules
             .order
