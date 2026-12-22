@@ -3322,16 +3322,17 @@ impl Scooper {
             }
             Err(e) => {
                 let msg = e.to_string();
-                // Local-node rejects arrive as opaque reason CBOR. The tx
-                // already passed our own evaluator, so a reject is a state
-                // conflict (spent input, mempool race) — race-lost, not uplc
-                // divergence. The reason hex embeds the conflicting outrefs;
-                // matching plan input hashes against it classifies WHAT was
+                // Node rejects arrive as opaque reason CBOR (hex) from the
+                // socket, and as text from a submit API. The tx already
+                // passed our own evaluator, so a reject is a state conflict
+                // (spent input, mempool race) — race-lost, not uplc
+                // divergence. Both forms spell the conflicting tx hashes in
+                // hex; matching plan inputs against them classifies WHAT was
                 // contested (order / pool / wallet), which decides who gets
                 // quarantined — an order whose input is fine must not sit
                 // out minutes for a wallet-UTxO conflict.
-                let node_reject_hex: Option<&str> = msg.strip_prefix("node rejected tx: ");
-                if let Some(hex_reason) = node_reject_hex {
+                let node_reject: Option<&str> = msg.strip_prefix("node rejected tx: ");
+                if let Some(reject_reason) = node_reject {
                     self.metrics.node_rejects.fetch_add(1, Ordering::Relaxed);
                     // Keep what the node refused. A reject is not always a
                     // race: on 2026-09-28 mainnet refused a stableswap
@@ -3345,13 +3346,13 @@ impl Scooper {
                     if let Err(e) = std::fs::write(format!("{base}.cbor"), &final_tx.cbor) {
                         warn!(%e, "couldn't write rejected tx dump");
                     }
-                    let _ = std::fs::write(format!("{base}.reason.hex"), hex_reason);
+                    let _ = std::fs::write(format!("{base}.reason.hex"), reject_reason);
                     prune_reject_dumps();
                 }
                 let is_race_lost = msg.contains("BadInputsUTxO")
                     || msg.contains("ConwayMempoolFailure")
                     || msg.contains("All inputs are spent")
-                    || node_reject_hex.is_some();
+                    || node_reject.is_some();
                 let reason = if is_race_lost {
                     crate::metrics::BatchFailureReason::RaceLost
                 } else {
@@ -3377,28 +3378,29 @@ impl Scooper {
                     // that implicated only pools looks like it implicated
                     // nothing at all, and falls through to a blind retry.
                     let mut rejected_pools: Vec<(Ident, TransactionInput)> = vec![];
-                    if let Some(hex_reason) = node_reject_hex {
+                    if let Some(reject_reason) = node_reject {
                         let mut implicated_kinds: Vec<String> = Vec::new();
                         for input in plan_order_inputs.iter() {
-                            if hex_reason.contains(&hex::encode(input.0.transaction_id.as_ref())) {
+                            if reject_reason.contains(&hex::encode(input.0.transaction_id.as_ref()))
+                            {
                                 bad_refs.insert(input.to_string());
                                 implicated_kinds.push(format!("order {input}"));
                             }
                         }
                         for batch in &final_plan.batches {
                             let pin = &batch.pool.input;
-                            if hex_reason.contains(&hex::encode(pin.0.transaction_id.as_ref())) {
+                            if reject_reason.contains(&hex::encode(pin.0.transaction_id.as_ref())) {
                                 implicated_kinds
                                     .push(format!("pool {} ({})", batch.pool_ident, pin));
                                 rejected_pools.push((batch.pool_ident.clone(), pin.clone()));
                             }
                         }
                         if let Some((fi, _)) = &funding_owned
-                            && hex_reason.contains(&hex::encode(fi.0.transaction_id.as_ref()))
+                            && reject_reason.contains(&hex::encode(fi.0.transaction_id.as_ref()))
                         {
                             implicated_kinds.push(format!("funding {fi}"));
                         }
-                        if hex_reason
+                        if reject_reason
                             .contains(&hex::encode(collateral_input.0.transaction_id.as_ref()))
                         {
                             implicated_kinds.push(format!("collateral {collateral_input}"));
@@ -3406,7 +3408,7 @@ impl Scooper {
                         warn!(
                             tx_hash = %final_tx.tx_hash_hex,
                             implicated = ?implicated_kinds,
-                            reason_hex = %hex_reason,
+                            reason = %reject_reason,
                             "node rejected scoop tx",
                         );
                         Self::diagnose_rejected_scoop(
@@ -3430,7 +3432,7 @@ impl Scooper {
                         Some((h, n)) if h == &final_tx.tx_hash_hex => n + 1,
                         _ => 1,
                     };
-                    if node_reject_hex.is_some() {
+                    if node_reject.is_some() {
                         self.last_node_reject = Some((final_tx.tx_hash_hex.clone(), repeat_count));
                     }
                     // A pool UTxO the node keeps calling bad is evidence
@@ -3458,7 +3460,7 @@ impl Scooper {
                     // Pools that were NOT implicated this time are healthy
                     // again: drop any streak so a later genuine race starts
                     // from zero.
-                    if node_reject_hex.is_some() {
+                    if node_reject.is_some() {
                         let implicated: std::collections::BTreeSet<&Ident> =
                             rejected_pools.iter().map(|(i, _)| i).collect();
                         self.pool_reject_streak.retain(|(ident, _), _| implicated.contains(ident));
@@ -3486,7 +3488,7 @@ impl Scooper {
                             until_slot,
                             "temporarily quarantining spent orders"
                         );
-                    } else if node_reject_hex.is_some() && repeat_count < 3 {
+                    } else if node_reject.is_some() && repeat_count < 3 {
                         // Node reject implicating none of the orders (pool /
                         // wallet contention): retry next cycle against fresh
                         // state instead of benching innocent orders.
