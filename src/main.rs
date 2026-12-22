@@ -218,8 +218,9 @@ async fn run() -> Result<()> {
     }
 
     // Captured before `protocol` moves into manager_loop.
-    let mempool_spawn = protocol.v4.as_ref().and_then(|v4| {
-        v4.mempool.clone().map(|cfg| {
+    let mempool_spawn = match protocol.v4.as_ref().and_then(|v4| Some((v4, v4.mempool.clone()?))) {
+        Some((v4, cfg)) => {
+            let source = cfg.source()?;
             let watch = mempool::ProtocolWatch {
                 pool_script_hash: v4.pool_script_hash,
                 order_script_hashes: v4.order_script_hashes.clone(),
@@ -244,14 +245,24 @@ async fn run() -> Result<()> {
                     }
                     None
                 };
-            (cfg, watch, provisional)
-        })
-    });
-    let scooper_provisional = mempool_spawn.as_ref().and_then(|(_, _, p)| p.clone());
-    let scooper_node_submit = mempool_spawn
+            Some((cfg, source, watch, provisional))
+        }
+        None => None,
+    };
+    let scooper_provisional = mempool_spawn.as_ref().and_then(|(_, _, _, p)| p.clone());
+    // An observer submits nothing, so its submit-url is not held to anything.
+    let scooper_node_submit = match (&mempool_spawn, &v4_execution) {
+        (Some((cfg, _, _, Some(_))), Some(exec)) if !observer => {
+            Some(cfg.node_submit(&exec.submit_url)?)
+        }
+        _ => None,
+    };
+    // Filled by the N2N mempool source, emptied by the v4 indexer.
+    let relayed_mempool = Arc::new(mempool::n2n::RelayedMempool::default());
+    let indexer_relayed_mempool = mempool_spawn
         .as_ref()
-        .filter(|(_, _, p)| p.is_some())
-        .map(|(cfg, _, _)| (cfg.socket_path.clone(), cfg.network_magic));
+        .filter(|(_, source, _, _)| matches!(source, mempool::MempoolSource::N2n(_)))
+        .map(|_| relayed_mempool.clone());
     let manager_handle = tokio::spawn(manager_loop(
         v3_state.clone(),
         v4_state.clone(),
@@ -261,6 +272,7 @@ async fn run() -> Result<()> {
         config.acropolis_config()?,
         protocol,
         persistence.clone(),
+        indexer_relayed_mempool,
         shutdown.child_token(),
     ));
     let v4_fee = v4_execution.as_ref().map(|e| e.fee);
@@ -276,14 +288,16 @@ async fn run() -> Result<()> {
         .unwrap_or_default();
     let paused = Arc::new(AtomicBool::new(false));
     let metrics = Arc::new(metrics::Metrics::new());
-    // Mempool monitor (phase 1: observation only): mirrors the local node's
+    // Mempool monitor (phase 1: observation only): mirrors the node's
     // mempool and measures how far pre-block we see relevant txs. Config
     // absent → not spawned.
-    if let (Some((mempool_cfg, watch, provisional)), Some(v4_state_ref)) =
+    if let (Some((mempool_cfg, source, watch, provisional)), Some(v4_state_ref)) =
         (mempool_spawn, v4_state.as_ref())
     {
         tokio::spawn(mempool::run_mempool_monitor(
-            mempool_cfg,
+            source,
+            mempool_cfg.network_magic,
+            relayed_mempool,
             watch,
             v4_state_ref.clone(),
             event_tx.subscribe(),
@@ -383,6 +397,7 @@ async fn manager_loop(
     config: Arc<::config::Config>,
     protocol: ProtocolConfig,
     persistence: Arc<dyn Persistence>,
+    relayed_mempool: Option<Arc<mempool::n2n::RelayedMempool>>,
     shutdown: CancellationToken,
 ) {
     let mut force_restart = false;
@@ -428,6 +443,9 @@ async fn manager_loop(
                 config::ROLLBACK_LIMIT,
                 persistence.indexer_dao("sundae_v4"),
             );
+            if let Some(relayed) = &relayed_mempool {
+                v4_index.set_relayed_mempool(relayed.clone());
+            }
             v4_index.load().await.unwrap();
             v4_index_and_config = Some((v4_index, v4_config));
         }

@@ -2137,7 +2137,8 @@ pub struct SundaeV4Protocol {
     #[serde_as(as = "serde_with::DisplayFromStr")]
     pub starting_point: Point,
     pub execution: Option<ScooperExecution>,
-    /// Local-node mempool monitor (N2C LocalTxMonitor). Absent = disabled.
+    /// Mempool monitor of our node, over its N2C socket or over N2N. Absent =
+    /// disabled.
     #[serde(default)]
     pub mempool: Option<crate::mempool::MempoolMonitorConfig>,
     /// Optional blueprint for deriving scripts. Retained for serde round-trip.

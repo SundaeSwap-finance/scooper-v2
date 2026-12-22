@@ -11,7 +11,8 @@ list can scoop.
 
 - A Linux x86_64 host.
 - A synced `cardano-node` on the same host. The scooper uses its N2N port to
-  follow the chain and its socket to submit and to read the mempool.
+  follow the chain and its socket to submit and to read the mempool. An
+  Amaru node works too, see [Run with an Amaru node](#run-with-an-amaru-node).
 - The `scooper-v2` binary of the current release, from the
   [releases page](https://github.com/SundaeSwap-finance/scooper-v2/releases),
   or the Docker image (see [Docker](#docker)).
@@ -107,6 +108,72 @@ The status surface has no authentication, and `/pause` stops scooping. Keep
 public interface.
 
 For alerts and a dashboard, see [`deploy/README.md`](../deploy/README.md).
+
+## Run with an Amaru node
+
+[Amaru](https://github.com/pragma-org/amaru) has no node socket. The scooper
+then reads the mempool over N2N, and submits to the HTTP submit API of Amaru.
+Everything else in this guide is the same.
+
+In N2N a node offers its mempool to the peers it connects to. So Amaru
+connects to the scooper, and the scooper listens for it. The scooper still
+connects to Amaru to follow the chain, as it does with a `cardano-node`.
+
+Start Amaru with the submit API on and the scooper as a peer:
+
+```sh
+amaru node run --network mainnet \
+  --submit-api-listen-on 127.0.0.1:8090 \
+  --peer 127.0.0.1:3010
+```
+
+If you already pass `--peer`, repeat it. Then set these keys. All of them
+except `node-addresses` are in [`config/amaru.json`](../config/amaru.json),
+which you can pass as a second config file:
+
+```sh
+./scooper-v2 --config config.json --config amaru.json
+```
+
+| Key | Set it to | Environment variable |
+| --- | --- | --- |
+| `protocol.v4.mempool.n2n.listen` | the address and port the scooper listens on for Amaru, the one in `--peer` | `SCOOPER_V2_PROTOCOL__V4__MEMPOOL__N2N__LISTEN` |
+| `protocol.v4.mempool.n2n.node` | the IP address or host name of Amaru | `SCOOPER_V2_PROTOCOL__V4__MEMPOOL__N2N__NODE` |
+| `protocol.v4.execution.submit-url` | `http://<amaru>/api/submit/tx`, on the port of `--submit-api-listen-on` | `SCOOPER_V2_PROTOCOL__V4__EXECUTION__SUBMIT-URL` |
+| `acropolis.module.peer-network-interface.node-addresses` | the N2N `host:port` of Amaru (`--peers-listen-on`, port 3001 by default) | none, it is a list |
+
+A shell cannot `export` a variable with a `-` in its name. Use `env`, Docker
+or systemd to set `SUBMIT-URL`, or set the key in the config file.
+
+`network-magic` and `execute` mean the same as with a socket. When `n2n` is
+set, `socket-path` is ignored and you do not have to remove it.
+
+Three rules:
+
+- **The three addresses must be the same node.** A scoop can spend the output
+  of a transaction that is still in the mempool. Only the node that has that
+  transaction accepts the scoop. For the same reason the scooper does not
+  start if `submit-url` is not an `/api/submit/tx` endpoint.
+- **Only `node` can connect.** The scooper trusts the transactions it gets
+  on this port, and it closes connections from other addresses. If Amaru
+  reaches the scooper through NAT or a load balancer, the scooper sees the
+  address of that device. Open the port to Amaru only.
+- **Do the first sync from a node that has the history.** The replay starts at
+  `starting-point`, and an Amaru node that was bootstrapped from a snapshot has
+  no blocks from before the snapshot. The scooper does not report this: it
+  continues from the tip and says it is synced, with 0 pools. Set
+  `node-addresses` to a `cardano-node` for the first sync. When it is done,
+  stop the scooper, set `node-addresses` to Amaru, and start it again. The
+  same applies when you delete the database, or bootstrap Amaru again while
+  the scooper is stopped.
+
+To check it, look for `mempool monitor connected to node` in the log.
+`scooper_mempool_monitor_connected` is 1, and
+`scooper_mempool_last_snapshot_unix` moves with every block.
+
+With a `cardano-node`, keep `socket-path`. It gives the exact content of the
+mempool. Over N2N a node only says what enters its mempool, so the scooper
+works out from the blocks what left it.
 
 ## Upgrade to a new release
 
@@ -208,6 +275,7 @@ complete. See [First sync](../README.md#first-sync) in the README.
 | `no orders could be added to batch` | No pending order can fill now. | Nothing. |
 | `temporarily quarantining order: fails eval in isolation (suspected scooper bug)` | The scooper built a scoop that the scripts reject. | Report it to SundaeSwap with the order id. Other orders are not affected. |
 | `permanently quarantining order` | The order can never be scooped as it was made. | Nothing. Its owner must cancel it. |
+| `refused an N2N connection that is not from the configured node` | Something other than `mempool.n2n.node` connected to the mempool port. | If the address is your Amaru node, set `node` to it. If not, close the port to it. |
 
 ## Docker
 
@@ -216,6 +284,11 @@ version. Mount your config at `/app/config.json` and a writable volume at
 `/app/data`, and point the database into that volume. The node socket and
 the key file must be reachable in the container at the paths the config
 names.
+
+With an [Amaru node](#run-with-an-amaru-node) there is no socket to mount.
+Set `mempool.n2n.listen` to `0.0.0.0:3010` and put both containers on one
+Docker network. Then `mempool.n2n.node` can be the name of the Amaru
+container, and the port does not have to be published.
 
 In a container, set `server.address` to `0.0.0.0:9999`, and publish the port
 on the loopback address of the host only, as below.

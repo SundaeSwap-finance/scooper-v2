@@ -1,10 +1,11 @@
 //! Mempool monitor + provisional order feed.
 //!
-//! Speaks the N2C LocalTxMonitor miniprotocol (via pallas-network) against a
-//! co-located cardano-node socket, mirrors the mempool, classifies each
-//! transaction against the v4 protocol's script hashes, and measures how far
-//! ahead of block inclusion the mempool showed us each relevant tx by
-//! correlating against the indexer's event stream.
+//! Reads the mempool of one node, over the N2C LocalTxMonitor miniprotocol
+//! (via pallas-network) against a co-located cardano-node socket, or over
+//! N2N from a node that has no such socket (see [`n2n`]). Mirrors it,
+//! classifies each transaction against the v4 protocol's script hashes, and
+//! measures how far ahead of block inclusion the mempool showed us each
+//! relevant tx by correlating against the indexer's event stream.
 //!
 //! With `execute = true`, order outputs on mempool txs are parsed into full
 //! [`SundaeV4Order`]s and published through a [`ProvisionalState`] shared
@@ -18,10 +19,12 @@
 //! tracked too, so orders being cancelled or scooped by someone else
 //! in-mempool stop being dispatched before the block confirms it.
 //!
-//! Protocol shape: `acquire` returns a mempool snapshot; `query_next_tx`
+//! N2C protocol shape: `acquire` returns a mempool snapshot; `query_next_tx`
 //! drains it; acquiring *again* blocks until the mempool has changed — so the
 //! loop is push-shaped with no polling interval. Every tx the node hands us
 //! has already passed full ledger validation against chain + mempool state.
+
+pub mod n2n;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -40,9 +43,15 @@ use crate::sundaev4::SundaeV4HistoricalState;
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct MempoolMonitorConfig {
-    /// Path to the local cardano-node's N2C unix socket.
-    pub socket_path: String,
-    /// Network magic for the N2C handshake (preview = 2, preprod = 1,
+    /// Path to the local cardano-node's N2C unix socket. Ignored when `n2n`
+    /// is set, so an overlay can move an existing config to N2N.
+    #[serde(default)]
+    pub socket_path: Option<String>,
+    /// Read the mempool over N2N instead, from a node with no N2C socket
+    /// (Amaru). The node dials us; see [`n2n`].
+    #[serde(default)]
+    pub n2n: Option<n2n::N2nConfig>,
+    /// Network magic for the handshake (preview = 2, preprod = 1,
     /// mainnet = 764824073).
     pub network_magic: u64,
     /// When true, mempool-seen orders become dispatch candidates (chained
@@ -50,6 +59,67 @@ pub struct MempoolMonitorConfig {
     /// node. False = observe only.
     #[serde(default)]
     pub execute: bool,
+}
+
+/// Where the monitor reads the mempool from, resolved from the config.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MempoolSource {
+    N2c { socket_path: String },
+    N2n(n2n::N2nConfig),
+}
+
+impl MempoolMonitorConfig {
+    pub fn source(&self) -> anyhow::Result<MempoolSource> {
+        match (&self.n2n, &self.socket_path) {
+            (Some(n2n), _) => Ok(MempoolSource::N2n(n2n.clone())),
+            (None, Some(path)) => Ok(MempoolSource::N2c {
+                socket_path: path.clone(),
+            }),
+            (None, None) => {
+                anyhow::bail!("protocol.v4.mempool needs a socket-path or an n2n section")
+            }
+        }
+    }
+
+    /// How to submit to the node this config reads from. A chained scoop is
+    /// valid only where its unconfirmed parent is, so with `n2n` the
+    /// `submit-url` must be a node's own submit API: Blockfrost, the usual
+    /// value there, would refuse every chained scoop.
+    pub fn node_submit(&self, submit_url: &str) -> anyhow::Result<NodeSubmit> {
+        match self.source()? {
+            MempoolSource::N2c { socket_path } => Ok(NodeSubmit::Socket {
+                path: socket_path,
+                network_magic: self.network_magic,
+            }),
+            MempoolSource::N2n(_) => {
+                anyhow::ensure!(
+                    submit_url.contains("/api/submit/tx"),
+                    "mempool.n2n with execute needs execution.submit-url to be the submit API \
+                     of the same node (http://<node>/api/submit/tx)"
+                );
+                Ok(NodeSubmit::SubmitApi {
+                    url: submit_url.to_string(),
+                })
+            }
+        }
+    }
+}
+
+/// How scoops reach the node whose mempool we read.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NodeSubmit {
+    /// N2C LocalTxSubmission over the node's socket.
+    Socket { path: String, network_magic: u64 },
+    /// The node's HTTP submit API, for a node with no socket.
+    SubmitApi { url: String },
+}
+
+impl NodeSubmit {
+    /// Whether `submit_url` is a different endpoint, worth trying when this
+    /// one does not answer.
+    pub fn has_fallback(&self) -> bool {
+        matches!(self, Self::Socket { .. })
+    }
 }
 
 /// The script hashes the monitor classifies against. Derived from the v4
@@ -516,11 +586,24 @@ pub enum NodeSubmitError {
     Transport(String),
 }
 
+/// Submit a tx to the node whose mempool we read.
+pub async fn submit_via_node(node: &NodeSubmit, cbor: &[u8]) -> Result<(), NodeSubmitError> {
+    match node {
+        NodeSubmit::Socket {
+            path,
+            network_magic,
+        } => submit_via_socket(path, *network_magic, cbor).await,
+        NodeSubmit::SubmitApi { url } => {
+            crate::sundaev4::submit::submit_cardano_api(url, cbor).await.map(|_| ())
+        }
+    }
+}
+
 /// Submit a tx through the local node's N2C LocalTxSubmission. The default
 /// submission path when a mempool config is present: ~12ms observed vs 1-2s
 /// through an external endpoint, and chained txs' parents are guaranteed
 /// visible to this node's mempool (we read them from there).
-pub async fn submit_via_node(
+async fn submit_via_socket(
     socket_path: &str,
     network_magic: u64,
     cbor: &[u8],
@@ -574,7 +657,9 @@ const SEEN_TTL: Duration = Duration::from_secs(1800);
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_mempool_monitor(
-    cfg: MempoolMonitorConfig,
+    source: MempoolSource,
+    network_magic: u64,
+    relayed: Arc<n2n::RelayedMempool>,
     watch: ProtocolWatch,
     v4_state: Arc<tokio::sync::Mutex<SundaeV4HistoricalState>>,
     events: tokio::sync::broadcast::Receiver<(u64, Vec<IndexEvent>)>,
@@ -592,7 +677,25 @@ pub async fn run_mempool_monitor(
         event_tx.clone(),
         metrics.clone(),
     );
-    let monitor = monitor_loop(cfg, watch, v4_state, seen, provisional, event_tx, metrics);
+    let mirror = MempoolMirror {
+        watch,
+        v4_state,
+        seen,
+        provisional,
+        event_tx,
+        metrics: metrics.clone(),
+        in_mempool: BTreeSet::new(),
+    };
+    let monitor = async {
+        match source {
+            MempoolSource::N2c { socket_path } => {
+                monitor_loop(socket_path, network_magic, mirror, metrics).await
+            }
+            MempoolSource::N2n(cfg) => {
+                n2n::relay_loop(cfg, network_magic, relayed, mirror, metrics).await
+            }
+        }
+    };
 
     tokio::select! {
         _ = shutdown.cancelled() => info!("mempool monitor shutting down"),
@@ -604,39 +707,25 @@ pub async fn run_mempool_monitor(
 /// Outer reconnect loop: the node restarting (or the socket perms changing)
 /// must degrade to warnings, never take the scooper down.
 async fn monitor_loop(
-    cfg: MempoolMonitorConfig,
-    watch: ProtocolWatch,
-    v4_state: Arc<tokio::sync::Mutex<SundaeV4HistoricalState>>,
-    seen: Arc<std::sync::Mutex<SeenMap>>,
-    provisional: Option<SharedProvisional>,
-    event_tx: tokio::sync::broadcast::Sender<(u64, Vec<IndexEvent>)>,
+    socket_path: String,
+    network_magic: u64,
+    mut mirror: MempoolMirror,
     metrics: Arc<Metrics>,
 ) {
     loop {
-        match pallas_network::facades::NodeClient::connect(&cfg.socket_path, cfg.network_magic)
-            .await
-        {
+        match pallas_network::facades::NodeClient::connect(&socket_path, network_magic).await {
             Ok(mut client) => {
-                info!(socket = %cfg.socket_path, "mempool monitor connected to node");
+                info!(socket = %socket_path, "mempool monitor connected to node");
                 metrics.mempool_connected.store(1, std::sync::atomic::Ordering::Relaxed);
-                if let Err(e) = watch_mempool(
-                    &mut client,
-                    &watch,
-                    &v4_state,
-                    &seen,
-                    provisional.as_ref(),
-                    &event_tx,
-                    &metrics,
-                )
-                .await
-                {
+                mirror.in_mempool.clear();
+                if let Err(e) = watch_mempool(&mut client, &mut mirror).await {
                     warn!(error = %e, "mempool monitor session ended; reconnecting");
                 }
                 client.abort().await;
                 metrics.mempool_connected.store(0, std::sync::atomic::Ordering::Relaxed);
             }
             Err(e) => {
-                warn!(error = %e, socket = %cfg.socket_path, "mempool monitor could not connect; retrying");
+                warn!(error = %e, socket = %socket_path, "mempool monitor could not connect; retrying");
             }
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -652,20 +741,48 @@ fn decode_mempool_tx(era: u8, raw: &[u8]) -> anyhow::Result<MultiEraTx<'_>> {
 
 async fn watch_mempool(
     client: &mut pallas_network::facades::NodeClient,
-    watch: &ProtocolWatch,
-    v4_state: &Arc<tokio::sync::Mutex<SundaeV4HistoricalState>>,
-    seen: &Arc<std::sync::Mutex<SeenMap>>,
-    provisional: Option<&SharedProvisional>,
-    event_tx: &tokio::sync::broadcast::Sender<(u64, Vec<IndexEvent>)>,
-    metrics: &Arc<Metrics>,
+    mirror: &mut MempoolMirror,
 ) -> anyhow::Result<()> {
     let monitor = client.monitor();
-    // Hashes currently in the node's mempool, as of the last snapshot.
-    let mut in_mempool: BTreeSet<Vec<u8>> = BTreeSet::new();
     loop {
         // First call returns the current snapshot; subsequent calls block
         // until the mempool changes.
         monitor.acquire().await?;
+        let mut snapshot: Vec<(u8, Vec<u8>)> = Vec::new();
+        while let Some((era, body)) = monitor.query_next_tx().await? {
+            snapshot.push((era, body.0.into()));
+        }
+        mirror.apply_snapshot(&snapshot).await;
+    }
+}
+
+/// What the monitor knows about the node's mempool. Each source feeds it
+/// whole snapshots, so everything past this point is the same for both.
+pub struct MempoolMirror {
+    watch: ProtocolWatch,
+    v4_state: Arc<tokio::sync::Mutex<SundaeV4HistoricalState>>,
+    seen: Arc<std::sync::Mutex<SeenMap>>,
+    provisional: Option<SharedProvisional>,
+    event_tx: tokio::sync::broadcast::Sender<(u64, Vec<IndexEvent>)>,
+    metrics: Arc<Metrics>,
+    /// Hashes currently in the node's mempool, as of the last snapshot.
+    in_mempool: BTreeSet<Vec<u8>>,
+}
+
+impl MempoolMirror {
+    /// Take in the full content of the node's mempool: `(era, tx CBOR)`
+    /// pairs, in the order the node admitted them.
+    pub async fn apply_snapshot(&mut self, snapshot: &[(u8, impl AsRef<[u8]>)]) {
+        let Self {
+            watch,
+            v4_state,
+            seen,
+            provisional,
+            event_tx,
+            metrics,
+            in_mempool,
+        } = self;
+        let provisional = provisional.as_ref();
         metrics.mempool_last_snapshot_unix.store(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -712,9 +829,8 @@ async fn watch_mempool(
         };
 
         let mut current: BTreeSet<Vec<u8>> = BTreeSet::new();
-        while let Some((era, body)) = monitor.query_next_tx().await? {
-            let raw: &[u8] = body.0.as_ref();
-            let tx = match decode_mempool_tx(era, raw) {
+        for (era, body) in snapshot {
+            let tx = match decode_mempool_tx(*era, body.as_ref()) {
                 Ok(tx) => tx,
                 Err(e) => {
                     debug!(era, error = %e, "mempool tx failed to decode; skipping");
@@ -844,7 +960,7 @@ async fn watch_mempool(
             }
         }
         drop(seen_map);
-        in_mempool = current;
+        *in_mempool = current;
         if !new_events.is_empty() {
             // Wake the scooper's dispatch loop; the provisional store is the
             // source of truth, the event is the doorbell.

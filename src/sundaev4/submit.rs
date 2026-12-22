@@ -2,6 +2,9 @@
 //! Blockfrost, or ogmios.
 
 use anyhow::{Context, Result, bail};
+use reqwest::StatusCode;
+
+use crate::mempool::NodeSubmitError;
 
 /// Submit HTTP client with a hard timeout. A default `reqwest::Client` has
 /// NO timeout — one hung submit endpoint blocks the dispatch loop forever
@@ -20,7 +23,8 @@ fn submit_client() -> reqwest::Client {
 /// Backend selection from the URL:
 /// - host contains `blockfrost.io` → Blockfrost `POST /tx/submit` with
 ///   `project_id` header taken from the URL's `project_id` query parameter
-/// - URL contains `/api/submit/tx` → cardano-submit-api (raw CBOR POST)
+/// - URL contains `/api/submit/tx` → cardano-submit-api, or the same endpoint
+///   of an Amaru node (raw CBOR POST)
 /// - otherwise → Ogmios JSON-RPC (`submitTransaction`)
 ///
 /// Returns the transaction hash on success.
@@ -28,7 +32,7 @@ pub async fn submit_tx(url: &str, cbor: &[u8]) -> Result<String> {
     if url.contains("blockfrost.io") {
         submit_blockfrost(url, cbor).await
     } else if url.contains("/api/submit/tx") {
-        submit_cardano_api(url, cbor).await
+        Ok(submit_cardano_api(url, cbor).await?)
     } else {
         submit_ogmios(url, cbor).await
     }
@@ -73,25 +77,37 @@ async fn submit_blockfrost(url: &str, cbor: &[u8]) -> Result<String> {
     }
 }
 
-async fn submit_cardano_api(url: &str, cbor: &[u8]) -> Result<String> {
-    let client = submit_client();
-    let resp = client
+/// Submit through a node's HTTP submit API: cardano-submit-api, or the one an
+/// Amaru node serves with `--submit-api-listen-on`.
+///
+/// The error says who refused. A 400 is the node's own verdict on the tx, so
+/// it is a [`NodeSubmitError::Rejected`] and carries the node's text, which
+/// names the bad inputs. Anything else says nothing about the tx.
+pub async fn submit_cardano_api(url: &str, cbor: &[u8]) -> Result<String, NodeSubmitError> {
+    let transport = |e: reqwest::Error| NodeSubmitError::Transport(e.to_string());
+    let resp = submit_client()
         .post(url)
         .header("Content-Type", "application/cbor")
         .body(cbor.to_vec())
         .send()
         .await
-        .context("submit request failed")?;
+        .map_err(transport)?;
 
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-
-    if status.is_success() {
-        // cardano-submit-api returns the tx hash as a JSON string
-        let hash = body.trim().trim_matches('"').to_string();
-        Ok(hash)
-    } else {
-        bail!("submit failed ({}): {}", status, body);
+    let body = resp.text().await.map_err(transport)?;
+    match status {
+        // The submit API returns the tx hash as a JSON string.
+        s if s.is_success() => Ok(body.trim().trim_matches('"').to_string()),
+        // Amaru answers 409 when its mempool already holds the tx, for
+        // example after a submit whose answer timed out. The tx is where we
+        // wanted it.
+        StatusCode::CONFLICT => {
+            let tx = pallas_traverse::MultiEraTx::decode(cbor)
+                .map_err(|e| NodeSubmitError::Transport(e.to_string()))?;
+            Ok(hex::encode(tx.hash()))
+        }
+        StatusCode::BAD_REQUEST => Err(NodeSubmitError::Rejected(body)),
+        _ => Err(NodeSubmitError::Transport(format!("{status}: {body}"))),
     }
 }
 
@@ -189,4 +205,84 @@ pub fn encode_language_views_multi(v3_params: &[i64], v2_params: Option<&[i64]>)
         }
     }
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TX: &str = include_str!("../../test/fixtures/mainnet-pool-create-4b814760.hex");
+
+    /// A submit API that gives one answer to the tx it is sent. Returns its
+    /// URL.
+    async fn answering(status: u16, body: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/submit/tx", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            // Read the whole request before answering: head, then the body
+            // it announces.
+            loop {
+                stream.read_buf(&mut request).await.unwrap();
+                let text = String::from_utf8_lossy(&request).to_lowercase();
+                let Some(head) = text.find("\r\n\r\n") else {
+                    continue;
+                };
+                let length = text[..head]
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .map_or(0, |n| n.parse().unwrap());
+                let body_at = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                if request.len() >= body_at + length {
+                    break;
+                }
+            }
+            let answer = format!(
+                "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        });
+        url
+    }
+
+    /// The scooper finds out who lost the race by looking for its inputs in
+    /// the node's reason, and it recognizes a node's verdict by this prefix.
+    #[tokio::test]
+    async fn a_refused_tx_is_a_node_reject_with_the_nodes_reason() {
+        let url = answering(400, "invalid inputs: Unknown input: ab12#0").await;
+        let err = submit_tx(&url, b"tx").await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "node rejected tx: invalid inputs: Unknown input: ab12#0"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_busy_node_has_not_judged_the_tx() {
+        for status in [500, 503] {
+            let url = answering(status, "Mempool is full").await;
+            let err = submit_cardano_api(&url, b"tx").await.unwrap_err();
+            assert!(
+                matches!(err, NodeSubmitError::Transport(_)),
+                "{status}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tx_the_node_already_holds_counts_as_submitted() {
+        let cbor = hex::decode(TX.trim()).unwrap();
+        let hash = hex::encode(pallas_traverse::MultiEraTx::decode(&cbor).unwrap().hash());
+        let url = answering(409, "Transaction is a duplicate").await;
+        assert_eq!(submit_cardano_api(&url, &cbor).await.unwrap(), hash);
+    }
+
+    #[tokio::test]
+    async fn an_accepted_tx_returns_its_hash() {
+        let url = answering(202, "\"ab12\"").await;
+        assert_eq!(submit_cardano_api(&url, b"tx").await.unwrap(), "ab12");
+    }
 }
