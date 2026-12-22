@@ -24,6 +24,7 @@ use crate::{
         SpentOrderReason, SpentPool,
     },
     historical_state::HistoricalState,
+    mempool::n2n::RelayedMempool,
     persistence::{
         IndexerDao, PersistedDatum, PersistedModuleConfig, PersistedTxo, ScoopRecord, SpentTxo,
         TxChanges,
@@ -140,6 +141,8 @@ pub struct SundaeV4Indexer {
     /// redeemer. We hydrate from the `module_configs` DB table on load and
     /// from on-chain Create redeemers during sync.
     module_configs: Mutex<PoolModuleConfigCache>,
+    /// Told what each block settles, when the mempool is read over N2N.
+    relayed_mempool: Option<Arc<RelayedMempool>>,
 }
 
 /// In-memory per-pool config cache, one map per module. Add a new field +
@@ -221,7 +224,12 @@ impl SundaeV4Indexer {
             tip_event_counter: 0,
             loaded_slot: 0,
             module_configs: Mutex::new(PoolModuleConfigCache::default()),
+            relayed_mempool: None,
         }
+    }
+
+    pub fn set_relayed_mempool(&mut self, relayed: Arc<RelayedMempool>) {
+        self.relayed_mempool = Some(relayed);
     }
 
     pub fn set_loaded_slot(&mut self, slot: u64) {
@@ -1846,6 +1854,10 @@ impl ChainIndex for SundaeV4Indexer {
             return Ok(());
         }
 
+        if let Some(relayed) = &self.relayed_mempool {
+            relayed.apply_block(info.slot, info.number);
+        }
+
         let mut history = self.state.lock().await;
         let state = history.update_slot(info.slot)?;
         state.tip_slot = info.slot;
@@ -1875,6 +1887,9 @@ impl ChainIndex for SundaeV4Indexer {
         let tx = MultiEraTx::decode(raw_tx)?;
         let this_tx_hash = tx.hash();
         trace!("v4: Ingesting tx: {}", hex::encode(this_tx_hash));
+        if let Some(relayed) = &self.relayed_mempool {
+            relayed.apply_block_tx(slot, &tx);
+        }
         let mut history = self.state.lock().await;
 
         let mut changes = TxChanges::new(info.slot, info.number);
@@ -2279,6 +2294,9 @@ impl ChainIndex for SundaeV4Indexer {
             }
         }
         let to_slot = point.slot();
+        if let Some(relayed) = &self.relayed_mempool {
+            relayed.rollback(to_slot);
+        }
         if matches!(point, Point::Origin) {
             self.dao.rollback(to_slot).await?;
         }

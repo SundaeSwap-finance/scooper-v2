@@ -143,6 +143,65 @@ mod tests {
         assert_eq!(hex::encode(&guard.backing.token), "55534472");
     }
 
+    fn mempool_of(files: &[&str]) -> (crate::mempool::MempoolMonitorConfig, String) {
+        let v4 = load_config(files).expect("config loads").protocol.v4.expect("v4");
+        let submit_url = v4.execution.expect("execution").submit_url;
+        (v4.mempool.expect("mempool"), submit_url)
+    }
+
+    /// Operators on a cardano-node keep the config they have.
+    #[test]
+    fn a_socket_path_alone_reads_and_submits_over_the_socket() {
+        use crate::mempool::{MempoolSource, NodeSubmit};
+        let (mempool, submit_url) = mempool_of(&["config/mainnet-v4.json"]);
+        let path = mempool.socket_path.clone().expect("socket-path");
+        assert_eq!(
+            mempool.source().unwrap(),
+            MempoolSource::N2c {
+                socket_path: path.clone()
+            }
+        );
+        assert_eq!(
+            mempool.node_submit(&submit_url).unwrap(),
+            NodeSubmit::Socket {
+                path,
+                network_magic: 764824073
+            }
+        );
+    }
+
+    /// An overlay cannot remove the `socket-path` of the config under it.
+    #[test]
+    fn the_amaru_overlay_moves_a_network_config_off_the_socket() {
+        use crate::mempool::{MempoolSource, NodeSubmit};
+        for network in ["config/mainnet-v4.json", "config/preview-v4.json"] {
+            let (mempool, submit_url) = mempool_of(&[network, "config/amaru.json"]);
+            assert!(matches!(mempool.source().unwrap(), MempoolSource::N2n(_)));
+            assert_eq!(
+                mempool.node_submit(&submit_url).unwrap(),
+                NodeSubmit::SubmitApi { url: submit_url }
+            );
+        }
+    }
+
+    /// Blockfrost never sees the mempool of the node, so it would refuse
+    /// every chained scoop.
+    #[test]
+    fn an_n2n_mempool_needs_the_submit_api_of_a_node() {
+        let (mempool, _) = mempool_of(&["config/mainnet-v4.json", "config/amaru.json"]);
+        let err = mempool
+            .node_submit("https://cardano-mainnet.blockfrost.io/api/v0/tx/submit")
+            .unwrap_err();
+        assert!(err.to_string().contains("submit-url"), "{err}");
+    }
+
+    #[test]
+    fn a_mempool_section_needs_a_source() {
+        let mempool: crate::mempool::MempoolMonitorConfig =
+            serde_json::from_str(r#"{"network-magic": 2}"#).unwrap();
+        assert!(mempool.source().is_err());
+    }
+
     #[test]
     fn peer_sharing_is_disabled_for_every_environment() {
         for file in [

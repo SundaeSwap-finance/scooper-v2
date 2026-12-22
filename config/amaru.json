@@ -1,0 +1,15 @@
+{
+  "protocol": {
+    "v4": {
+      "execution": {
+        "submit-url": "http://127.0.0.1:8090/api/submit/tx"
+      },
+      "mempool": {
+        "n2n": {
+          "listen": "127.0.0.1:3010",
+          "node": "127.0.0.1"
+        }
+      }
+    }
+  }
+}

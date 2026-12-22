@@ -97,9 +97,9 @@ pub struct Scooper {
     /// Unconfirmed orders observed in the local node's mempool, shared with
     /// the mempool monitor. None = chained execution disabled.
     v4_provisional: Option<crate::mempool::SharedProvisional>,
-    /// (socket path, network magic) for local-node submission of scoops
-    /// that chain on provisional parents.
-    v4_node_submit: Option<(String, u64)>,
+    /// How to submit to the node whose mempool we read, for scoops that chain
+    /// on provisional parents.
+    v4_node_submit: Option<crate::mempool::NodeSubmit>,
     /// (tx hash, consecutive node-reject count) — a tx rejected repeatedly
     /// is structurally stuck, not transiently contested.
     last_node_reject: Option<(String, u32)>,
@@ -209,7 +209,7 @@ impl Scooper {
         metrics: Arc<Metrics>,
         v4_intents: Option<crate::sundaev4::intents::IntentServiceHandle>,
         v4_provisional: Option<crate::mempool::SharedProvisional>,
-        v4_node_submit: Option<(String, u64)>,
+        v4_node_submit: Option<crate::mempool::NodeSubmit>,
     ) -> Result<Self> {
         if let Some(dir) = &trace_directory {
             fs::create_dir_all(dir)?;
@@ -3178,7 +3178,7 @@ impl Scooper {
         let is_chained = !tx_provisional_parents.is_empty() || funding_is_predicted;
         let submit_start = std::time::Instant::now();
         let submit_result: anyhow::Result<String> = match &self.v4_node_submit {
-            Some((socket, magic)) => {
+            Some(node) => {
                 if is_chained {
                     info!(
                         tx_hash = %final_tx.tx_hash_hex,
@@ -3187,10 +3187,14 @@ impl Scooper {
                         "chained scoop: submitting via local node",
                     );
                 }
-                match crate::mempool::submit_via_node(socket, *magic, &final_tx.cbor).await {
+                match crate::mempool::submit_via_node(node, &final_tx.cbor).await {
                     Ok(()) => Ok(final_tx.tx_hash_hex.clone()),
                     Err(e @ crate::mempool::NodeSubmitError::Rejected(_)) => Err(e.into()),
-                    Err(crate::mempool::NodeSubmitError::Transport(e)) if !is_chained => {
+                    // A node we reach over its submit API has `submit_url`
+                    // itself: there is no second endpoint to fall back to.
+                    Err(crate::mempool::NodeSubmitError::Transport(e))
+                        if !is_chained && node.has_fallback() =>
+                    {
                         warn!(error = %e, "local node submission failed; falling back to submit_url");
                         crate::sundaev4::submit::submit_tx(&exec.submit_url, &final_tx.cbor).await
                     }
